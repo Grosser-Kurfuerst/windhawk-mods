@@ -5844,11 +5844,10 @@ void PauseRepeaterAnimations() {
             L"Microsoft.UI.Xaml.Controls.ItemsRepeater") {
         return;
     }
-    if (auto property = RepeaterAnimatorProperty()) {
-        g_animatorKept = repeater.ReadLocalValue(property);
-        repeater.SetValue(property, nullptr);
-        g_animatorPaused = true;
-    }
+    // Do not clear TaskbarFrameRepeater.Animator to nullptr: Windows 11's
+    // TaskbarFrame::SetSuppressAnimations (called on virtual desktop switch)
+    // dereferences Animator without a null check and crashes at +0x40.
+    // Pausing per-item Visual.ImplicitAnimations below is sufficient and safe.
     const int count = Media::VisualTreeHelper::GetChildrenCount(repeater);
     for (int i = 0; i < count; i++) {
         auto child = Media::VisualTreeHelper::GetChild(repeater, i)
