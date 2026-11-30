@@ -11005,6 +11005,11 @@ bool IsTaskbarWindow(HWND hWnd) {
             _wcsicmp(className, L"Shell_SecondaryTrayWnd") == 0);
 }
 
+// Taskbar whose hideDelay timer is still counting down (taskbar thread only),
+// so shorter TaskbarWay/Taskband reschedules do not cut hideDelay short.
+HWND g_hideDelayWnd = nullptr;
+double g_hideDelayUntil = 0;
+
 using SetTimer_t = decltype(&SetTimer);
 SetTimer_t SetTimer_Original;
 UINT_PTR WINAPI SetTimer_Hook(HWND hWnd,
@@ -11025,6 +11030,10 @@ UINT_PTR WINAPI SetTimer_Hook(HWND hWnd,
             }
             // A timer can't be shorter than 10 ms anyway.
             uElapse = (UINT)std::max(delay, 10);
+            if (nIDEvent == kHideTimerId) {
+                g_hideDelayWnd = hWnd;
+                g_hideDelayUntil = NowSeconds() + uElapse / 1000.0;
+            }
         }
     }
     return SetTimer_Original(hWnd, nIDEvent, uElapse, lpTimerFunc);
@@ -11032,6 +11041,10 @@ UINT_PTR WINAPI SetTimer_Hook(HWND hWnd,
 
 // Starts the taskbar's own hide timer with a delay of the mod's choosing.
 void ScheduleTaskbarHide(HWND hTaskbarWnd, UINT delayMs) {
+    if (delayMs >= (UINT)std::max(g_settings.hideDelay, 10)) {
+        g_hideDelayWnd = hTaskbarWnd;
+        g_hideDelayUntil = NowSeconds() + delayMs / 1000.0;
+    }
     SetTimer_Original(hTaskbarWnd, kHideTimerId, delayMs, nullptr);
 }
 
@@ -11192,7 +11205,9 @@ void CheckTaskbarWay(HWND taskbar) {
     if (hidden && !inTheWay) {
         UnhideTaskbar(taskbar);
     } else if (!hidden && inTheWay) {
-        ScheduleTaskbarHide(taskbar, kTaskbarWayHideMs);
+        if (taskbar != g_hideDelayWnd || NowSeconds() >= g_hideDelayUntil) {
+            ScheduleTaskbarHide(taskbar, kTaskbarWayHideMs);
+        }
     }
 }
 
@@ -12628,6 +12643,9 @@ LRESULT CALLBACK TaskbarSubclassProc(HWND hWnd,
     if (uMsg == WM_TIMER && wParam == kHideTimerId && TaskbarWayWatched() &&
         !WindowInTaskbarWay(hWnd)) {
         KillTimer(hWnd, kHideTimerId);
+        if (hWnd == g_hideDelayWnd) {
+            g_hideDelayUntil = 0;
+        }
         return 0;
     }
     if (uMsg == WM_TIMER && wParam == kTaskbarWayTimerId) {
@@ -12801,9 +12819,15 @@ LRESULT CALLBACK TaskbandSubclassProc(HWND hWnd,
             const double keep =
                 taskbar == g_keepShownWnd ? g_keepShownUntil - NowSeconds()
                                           : 0.0;
+            const UINT remaining =
+                taskbar == g_hideDelayWnd
+                    ? (UINT)std::max(0.0,
+                                     (g_hideDelayUntil - NowSeconds()) * 1000)
+                    : 0;
             ScheduleTaskbarHide(
-                taskbar, std::max(300u, (UINT)(std::max(keep, 0.0) * 1000) +
-                                            150));
+                taskbar,
+                std::max({300u, remaining,
+                          (UINT)(std::max(keep, 0.0) * 1000) + 150}));
         }
     }
     return DefSubclassProc(hWnd, uMsg, wParam, lParam);
