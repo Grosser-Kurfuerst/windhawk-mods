@@ -11098,6 +11098,8 @@ BOOL CALLBACK WindowInTheWayProc(HWND hWnd, LPARAM lParam) {
 // Island::UpdateWindowEvents), not every few moments.
 constexpr std::pair<DWORD, DWORD> kWindowEventRanges[] = {
     {EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND},
+    {EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND},
+    {EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND},
     {EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE},
     {EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE},
     {0x8017, 0x8018},  // EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED
@@ -12851,14 +12853,16 @@ SRWLOCK g_taskbarWayLock = SRWLOCK_INIT;
 UINT_PTR g_taskbarWayBatch;
 
 void CALLBACK TaskbarWayEventProc(HWINEVENTHOOK,
-                                  DWORD,
+                                  DWORD event,
                                   HWND hWnd,
                                   LONG idObject,
                                   LONG idChild,
                                   DWORD,
                                   DWORD) {
-    if (!g_taskbarWayBatch && IsWindowEventForApp(hWnd, idObject, idChild)) {
-        g_taskbarWayBatch = SetTimer(nullptr, 0, kTaskbarWayBatchMs, nullptr);
+    if (event == EVENT_SYSTEM_FOREGROUND ||
+        IsWindowEventForApp(hWnd, idObject, idChild)) {
+        g_taskbarWayBatch =
+            SetTimer(nullptr, g_taskbarWayBatch, kTaskbarWayBatchMs, nullptr);
     }
 }
 
