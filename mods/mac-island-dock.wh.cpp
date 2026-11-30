@@ -156779,8 +156779,9 @@ void Island::AnimationFrame() {
                       0.45, dt)) {
         apps = true;
     }
+    const double usageDuration = AnimationSeconds(kUsageChangeSeconds, true);
     for (double changedAt : m_usageChangedAt) {
-        if (changedAt && now - changedAt < kUsageChangeSeconds) {
+        if (changedAt && now - changedAt < usageDuration) {
             apps = true;
         }
     }
