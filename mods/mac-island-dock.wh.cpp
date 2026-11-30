@@ -94250,6 +94250,24 @@ class TrayListPanel : public Panel {
         }
     }
 
+    bool IconScreenRect(const std::wstring& key, RECT* out) const {
+        RECT win{};
+        if (!IsOpen() || !m_hwnd || !GetWindowRect(m_hwnd, &win)) {
+            return false;
+        }
+        const LONG ox = win.left + m_contentOffset.x;
+        const LONG oy = win.top + m_contentOffset.y;
+        for (size_t i = 0; i < m_icons.size() && i < m_cells.size(); i++) {
+            if (m_icons[i].icon.key == key) {
+                const D2D1_RECT_F& c = m_cells[i];
+                *out = {ox + (LONG)c.left, oy + (LONG)c.top,
+                        ox + (LONG)c.right, oy + (LONG)c.bottom};
+                return true;
+            }
+        }
+        return false;
+    }
+
    protected:
     void Prepare(float scale) override {
         if (!m_wic) {
@@ -150499,6 +150517,10 @@ void Island::PublishTrayPlaces() {
                 }
             }
         }
+        RECT panelRect{};
+        if (m_trayListPanel.IconScreenRect(icon.key, &panelRect)) {
+            rect = panelRect;
+        }
         places.push_back(
             {icon.owner, icon.id, icon.guid, icon.hasGuid, rect});
     }
@@ -156939,6 +156961,7 @@ void Island::AnimationFrame() {
     for (Panel* panel : Panels()) {
         panels = panel->Animate(dt) || panels;
     }
+    PublishTrayPlaces();
     panels = m_settingsWindow.Animate(dt) || panels;
     m_animating = expanding || panels || apps;
 }
@@ -163459,6 +163482,9 @@ void Island::UpdateTrayList() {
     }
     m_trayListPanel.SetIcons(std::move(entries),
                              g_settings.islandTrayStyle == 2);
+    if (m_trayListPanel.IsOpen()) {
+        PublishTrayPlaces();
+    }
 }
 
 bool Island::PressBannerReply(POINT pt) {
