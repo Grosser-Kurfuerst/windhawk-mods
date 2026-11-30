@@ -6679,7 +6679,7 @@ void OnRunningStateChanged(winrt::weak_ref<FrameworkElement> weakButton,
     icon->open = open;
     // Its line, made by Windows only now for a pinned app: a dot too (see
     // UpdateDots).
-    if (open) {
+    if (open && g_settings.dotIndicator && IsDock()) {
         MakeDots(*icon, button);
         StartRendering();
     }
