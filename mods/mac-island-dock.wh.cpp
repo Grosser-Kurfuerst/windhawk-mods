@@ -12443,9 +12443,10 @@ LRESULT CALLBACK TaskbarSubclassProc(HWND hWnd,
     // (Its own hiding switched too: the dock's room follows, see
     // GrownTaskbar.)
     const bool colorsChanged =
-        uMsg == WM_SETTINGCHANGE && lParam && IsDock() &&
-        (wcscmp((PCWSTR)lParam, L"ImmersiveColorSet") == 0 ||
-         wcscmp((PCWSTR)lParam, L"TraySettings") == 0);
+        uMsg == WM_SETTINGCHANGE && lParam &&
+        ((IsDock() && wcscmp((PCWSTR)lParam, L"ImmersiveColorSet") == 0) ||
+         ((SlidesItself() || AppsTaskbarEffects()) &&
+          wcscmp((PCWSTR)lParam, L"TraySettings") == 0));
     if ((uMsg == WM_DISPLAYCHANGE || displayChanged || colorsChanged) &&
         !g_unloading) {
         if (hWnd == FindCurrentProcessTaskbarWnd()) {
@@ -160671,6 +160672,7 @@ void ExplorerModSettingsChanged() {
     ApplySettings();
     SubclassTaskbars();
     UpdateAutoHide();
+    RefreshDockRoom();
     // The bottom edge is only watched for the dock.
     StopEdgeWatch();
     StartEdgeWatch();
