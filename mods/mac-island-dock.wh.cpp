@@ -150307,8 +150307,9 @@ void Island::AnimationFrame() {
     apps |= m_clockWidth >= 0 &&
             SpringTowards(m_clockWidth, m_clockWidthVelocity,
                           m_clockWidthTarget, 0.45, dt);
+    const double usageDuration = AnimationSeconds(kUsageChangeSeconds, true);
     for (double changedAt : m_usageChangedAt) {
-        if (changedAt && now - changedAt < kUsageChangeSeconds) {
+        if (changedAt && now - changedAt < usageDuration) {
             apps = true;
         }
     }
