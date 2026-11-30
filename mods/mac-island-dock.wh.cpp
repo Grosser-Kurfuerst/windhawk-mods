@@ -162177,6 +162177,12 @@ void Island::OnTrayAppWindow(HWND hWnd) {
         processId != m_trayAppProcess) {
         return;
     }
+    // Skip standard app windows (with minimize/maximize buttons or resizable
+    // borders) so only borderless tray flyouts are repositioned under the pill.
+    const LONG_PTR style = GetWindowLongPtr(hWnd, GWL_STYLE);
+    if (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME)) {
+        return;
+    }
     RECT rect;
     MONITORINFO monitor{sizeof(monitor)};
     if (!GetWindowRect(hWnd, &rect) ||
