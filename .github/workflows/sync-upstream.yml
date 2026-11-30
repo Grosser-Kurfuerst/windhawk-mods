@@ -1,0 +1,62 @@
+name: Sync Upstream (mac-island-dock)
+
+on:
+  schedule:
+    # Weekly on Monday at 00:00 UTC (08:00 Beijing time)
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository_owner == 'Grosser-Kurfuerst'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check SYNC_TOKEN secret
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::error::Missing repository secret SYNC_TOKEN (needs Contents + Workflows read/write)."
+            exit 1
+          fi
+
+      - name: Checkout my-custom
+        uses: actions/checkout@v4
+        with:
+          ref: my-custom
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Sync main and rebase my-custom if mac-island-dock changed
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/ramensoftware/windhawk-mods.git
+          git fetch upstream main
+
+          # Keep origin/main as a pure fast-forward mirror of upstream/main
+          git push origin refs/remotes/upstream/main:refs/heads/main
+
+          # Only rebase my-custom when upstream actually changed mods/mac-island-dock.wh.cpp
+          BASE=$(git merge-base HEAD upstream/main)
+          if git diff --quiet "$BASE" upstream/main -- mods/mac-island-dock.wh.cpp; then
+            echo "No upstream changes to mods/mac-island-dock.wh.cpp since $BASE; origin/main synced, skipping my-custom rebase."
+            exit 0
+          fi
+
+          echo "Upstream updated mods/mac-island-dock.wh.cpp; rebasing my-custom onto upstream/main..."
+          if ! git rebase upstream/main; then
+            echo "::error::Rebase conflict while updating mods/mac-island-dock.wh.cpp onto upstream/main. Please resolve locally."
+            git rebase --abort
+            exit 1
+          fi
+
+          git push --force-with-lease origin my-custom
+          echo "Successfully rebased and pushed my-custom onto upstream/main."
