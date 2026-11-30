@@ -11389,9 +11389,15 @@ bool CoversMonitor(HWND hWnd,
         rect.bottom < monitorRect.bottom || IsShellOverlay(processId)) {
         return false;
     }
-    // Exactly the screen: full screen, whatever its style (a browser keeps
-    // its window "maximized" while it plays a video in full screen).
+    // Exactly the screen: full screen, unless it is a normal maximized app
+    // window (custom-frame WinUI/Electron apps fill the auto-hide monitor
+    // exactly while keeping standard window styles).
     if (EqualRect(&rect, &monitorRect)) {
+        if (IsZoomed(hWnd) && !windowsSaysBusy &&
+            (GetWindowLongPtr(hWnd, GWL_STYLE) &
+             (WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX))) {
+            return false;
+        }
         return true;
     }
     // Bigger than the screen: a maximized window (with the taskbar hidden,
