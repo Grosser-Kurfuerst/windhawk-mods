@@ -9482,7 +9482,10 @@ bool ApplyStyleUnscoped(XamlRoot xamlRoot, HWND hWnd, bool mainTaskbar) {
         } else if (IsTransparentTaskbar() && !background) {
             IslandLog(L"TaskbarBackground not found");
         }
-        SetupDockBehavior(hWnd, frame, nullptr);
+        if (g_settings.taskbarMode !=
+            decltype(g_settings.taskbarMode)::Windows) {
+            SetupDockBehavior(hWnd, frame, nullptr);
+        }
         return true;
     }
 
