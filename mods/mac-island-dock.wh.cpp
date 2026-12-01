@@ -10738,10 +10738,17 @@ void LogUnhideAfterFlash(int flags, int request) {
     }
 }
 
-// Whether a button of the dock is asking for attention (flashing).
+// Whether a button of the dock on any monitor is asking for attention
+// (Windows' main CTaskListWnd::PermitAutoHide returns FALSE even when the
+// flashing app is on a secondary monitor). Taskbar thread only.
 bool AnyDockIconAsksAttention() {
-    return std::any_of(g_dock.icons.begin(), g_dock.icons.end(),
-                       [](const DockIcon& icon) { return icon.attention; });
+    auto has = [](const std::vector<DockIcon>& icons) {
+        return std::any_of(icons.begin(), icons.end(),
+                           [](const DockIcon& icon) { return icon.attention; });
+    };
+    return has(g_dock.icons) ||
+           std::any_of(g_otherDocks.begin(), g_otherDocks.end(),
+                       [&](const auto& state) { return has(state->icons); });
 }
 
 // Unless the whole dock is wanted, the taskbar doesn't show itself when an
