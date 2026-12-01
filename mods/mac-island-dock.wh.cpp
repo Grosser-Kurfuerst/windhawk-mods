@@ -6603,13 +6603,13 @@ void OnDockPressed(Input::PointerRoutedEventArgs const& args) {
                                     L"Taskbar.TaskListButton") {
             DockIcon* icon = FindDockIcon(frameworkElement);
             if (icon && !icon->open) {
-                if (g_settings.keepOpenOnLaunch) {
+                const bool leftClick = args.GetCurrentPoint(nullptr)
+                                           .Properties()
+                                           .IsLeftButtonPressed();
+                if (g_settings.keepOpenOnLaunch && leftClick) {
                     KeepDockShown(kLaunchWaitSeconds);
                 }
-                if (g_settings.bounceOnLaunch &&
-                    args.GetCurrentPoint(nullptr)
-                        .Properties()
-                        .IsLeftButtonPressed()) {
+                if (g_settings.bounceOnLaunch && leftClick) {
                     StartBounce(*icon, kLaunchWaitBounceGroups);
                 }
             }
@@ -11205,9 +11205,13 @@ void CheckTaskbarWay(HWND taskbar) {
     if (hidden && !inTheWay) {
         UnhideTaskbar(taskbar);
     } else if (!hidden && inTheWay) {
-        if (taskbar != g_hideDelayWnd || NowSeconds() >= g_hideDelayUntil) {
-            ScheduleTaskbarHide(taskbar, kTaskbarWayHideMs);
-        }
+        const double now = NowSeconds();
+        const UINT delay =
+            taskbar == g_hideDelayWnd && now < g_hideDelayUntil
+                ? (UINT)std::max((double)kTaskbarWayHideMs,
+                                 (g_hideDelayUntil - now) * 1000)
+                : kTaskbarWayHideMs;
+        ScheduleTaskbarHide(taskbar, delay);
     }
 }
 
