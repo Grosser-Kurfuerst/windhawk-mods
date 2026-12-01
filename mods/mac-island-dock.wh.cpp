@@ -10859,14 +10859,26 @@ void LogUnhideAfterFlash(int flags, int request) {
 // transparent taskbar never does (its button shows it, once up). Not when
 // the user is reaching for it, nor when it was just asked up for something
 // else (like Start opening).
+// Whether any taskbar button on any monitor is asking for attention (Windows'
+// main CTaskListWnd::PermitAutoHide returns FALSE even when the flashing app
+// is on a secondary monitor). Taskbar thread only.
+bool AnyDockIconAskingAttention() {
+    auto has = [](const std::vector<DockIcon>& icons) {
+        return std::any_of(icons.begin(), icons.end(),
+                           [](const DockIcon& icon) { return icon.attention; });
+    };
+    return has(g_dockIcons) ||
+           std::any_of(g_otherDocks.begin(), g_otherDocks.end(),
+                       [&](const auto& state) { return has(state->icons); });
+}
+
 bool KeepsDownForAttention(HWND hTaskbarWnd) {
     // (A button asking for attention counts too: an app like Discord gets
     // the taskbar up before its flash reaches the mod.)
     return !g_unloading && SlidesItself() &&
            (!IsDock() || g_settings.attentionMode != AttentionMode::Dock) &&
            (NowSeconds() - g_lastFlashTime < kAttentionShowWindow ||
-            std::any_of(g_dockIcons.begin(), g_dockIcons.end(),
-                        [](const DockIcon& icon) { return icon.attention; })) &&
+            AnyDockIconAskingAttention()) &&
            (hTaskbarWnd != g_otherUnhideWnd ||
             NowSeconds() - g_otherUnhideAt >= kOtherUnhideSeconds) &&
            !UserIsReachingForTaskbar(hTaskbarWnd);
@@ -13335,8 +13347,7 @@ BOOL WINAPI CTaskListWnd_PermitAutoHide_Hook(void* pThis) {
     }
     if (!g_unloading && IsDock() &&
         g_settings.attentionMode != AttentionMode::Dock &&
-        std::any_of(g_dockIcons.begin(), g_dockIcons.end(),
-                    [](const DockIcon& icon) { return icon.attention; })) {
+        AnyDockIconAskingAttention()) {
         return TRUE;
     }
     // On the transparent taskbar, Windows would keep it up as long as a
@@ -13344,8 +13355,7 @@ BOOL WINAPI CTaskListWnd_PermitAutoHide_Hook(void* pThis) {
     // usual, unless the user is on it or in something of the taskbar's (a
     // jump list, a thumbnail).
     if (!g_unloading && !IsDock() && g_dockWnd &&
-        std::any_of(g_dockIcons.begin(), g_dockIcons.end(),
-                    [](const DockIcon& icon) { return icon.attention; }) &&
+        AnyDockIconAskingAttention() &&
         !UserIsReachingForTaskbar(g_dockWnd)) {
         POINT pt;
         HWND under = GetCursorPos(&pt) ? WindowFromPoint(pt) : nullptr;
