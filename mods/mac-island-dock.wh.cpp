@@ -13357,18 +13357,29 @@ BOOL WINAPI CTaskListWnd_PermitAutoHide_Hook(void* pThis) {
     if (!g_unloading && !IsDock() && g_dockWnd &&
         AnyDockIconAskingAttention() &&
         !UserIsReachingForTaskbar(g_dockWnd)) {
+        auto isTaskbarShellUi = [](HWND w) {
+            if (!w) {
+                return false;
+            }
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w, &pid);
+            if (pid != GetCurrentProcessId()) {
+                return false;
+            }
+            HWND root = GetAncestor(w, GA_ROOT);
+            WCHAR cls[32] = L"";
+            if (root && GetClassName(root, cls, ARRAYSIZE(cls)) &&
+                (_wcsicmp(cls, L"Progman") == 0 ||
+                 _wcsicmp(cls, L"WorkerW") == 0 ||
+                 _wcsicmp(cls, L"CabinetWClass") == 0)) {
+                return false;
+            }
+            return true;
+        };
         POINT pt;
         HWND under = GetCursorPos(&pt) ? WindowFromPoint(pt) : nullptr;
-        DWORD underProcess = 0;
-        DWORD foregroundProcess = 0;
-        if (under) {
-            GetWindowThreadProcessId(under, &underProcess);
-        }
-        if (HWND foreground = GetForegroundWindow()) {
-            GetWindowThreadProcessId(foreground, &foregroundProcess);
-        }
-        if (underProcess != GetCurrentProcessId() &&
-            foregroundProcess != GetCurrentProcessId()) {
+        if (!isTaskbarShellUi(under) &&
+            !isTaskbarShellUi(GetForegroundWindow())) {
             return TRUE;
         }
     }
