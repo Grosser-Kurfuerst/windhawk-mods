@@ -173,9 +173,9 @@ jobs:
           if ($imports -notcontains 'windhawk.dll') {
             throw "Compiled DLL does not import windhawk.dll!"
           }
-          $badRuntime = $imports | Where-Object { $_ -match '^(libc\+\+|libunwind|libstdc\+\+|libgcc)' }
+          $badRuntime = $imports | Where-Object { $_ -match '^(libc\+\+|libunwind|libstdc\+\+|libgcc).*\.dll$' }
           if ($badRuntime) {
-            throw "Unexpected non-static runtime DLL dependency: $($badRuntime -join ', ')"
+            throw "Unexpected non-Windhawk C++ runtime DLL dependency: $($badRuntime -join ', ')"
           }
 
           $meta = [ordered]@{
