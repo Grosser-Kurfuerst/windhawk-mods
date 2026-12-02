@@ -56,7 +56,7 @@ jobs:
             throw "clang++.exe not found at $clang"
           }
 
-      - name: Compile local@mac-island-dock-fork DLL (x64)
+      - name: Compile local@mac-island-dock-fork DLLs (x64 + x86)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -80,8 +80,11 @@ jobs:
 
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
           $dllName = "local@mac-island-dock-fork_${modVersion}_${shortSha}.dll"
+          $assetX64 = "local@mac-island-dock-fork_${modVersion}_${shortSha}_x64.dll"
+          $assetX86 = "local@mac-island-dock-fork_${modVersion}_${shortSha}_x86.dll"
           $srcOut = Join-Path $outDir "local@mac-island-dock-fork.wh.cpp"
-          $dllOut = Join-Path $outDir $dllName
+          $dllOut64 = Join-Path $outDir $assetX64
+          $dllOut32 = Join-Path $outDir $assetX86
           $defsHeader = Join-Path $outDir "wh_mod_defs.h"
 
           [System.IO.File]::WriteAllText($srcOut, $src, [System.Text.UTF8Encoding]::new($false))
@@ -92,90 +95,114 @@ jobs:
           )
 
           $clang = Join-Path $whDir "Compiler\bin\clang++.exe"
-          $engineDll = Join-Path $whDir "Engine\$ver\64\windhawk.dll"
-
           $apiHeader = Get-ChildItem -Path $whDir -Recurse -Filter "windhawk_api.h" | Select-Object -First 1
           if (-not $apiHeader) {
             throw "windhawk_api.h not found under $whDir"
           }
-          $libFile = Get-ChildItem -Path $whDir -Recurse -Include "libwindhawk.a", "windhawk.lib" |
-            Where-Object { $_.FullName -match 'x86_64|64' } | Select-Object -First 1
-          $linkTarget = if ($libFile) { $libFile.FullName } else { $engineDll }
-          Write-Host "Using API header dir: $($apiHeader.DirectoryName)"
-          Write-Host "Using Windhawk link target: $linkTarget"
+          $apiDir = $apiHeader.DirectoryName
 
-          $clangArgs = @(
-            '-std=c++23',
-            '-target', 'x86_64-w64-mingw32',
-            '-O2',
-            '-s',
-            '-shared',
-            '-DUNICODE',
-            '-D_UNICODE',
-            '-DWINVER=0x0A00',
-            '-D_WIN32_WINNT=0x0A00',
-            '-D_WIN32_IE=0x0A00',
-            '-DNTDDI_VERSION=0x0A000008',
-            '-D__USE_MINGW_ANSI_STDIO=0',
-            '-DWH_MOD',
-            '-I', $apiHeader.DirectoryName,
-            '-include', $defsHeader,
-            '-include', 'windhawk_api.h',
-            '-Wno-unused-parameter',
-            '-Wno-missing-field-initializers',
-            '-Wno-cast-function-type-mismatch',
-            $srcOut,
-            $linkTarget,
-            '-o', $dllOut
-          ) + $extraOpts
-
-          Write-Host "Compiling $dllName ..."
-          & $clang @clangArgs
-          if ($LASTEXITCODE -ne 0) {
-            throw "clang++ failed with exit code $LASTEXITCODE"
-          }
-
-          # Verify imported DLLs via PE32+ import table (no external objdump/dumpbin required)
-          $bytes = [System.IO.File]::ReadAllBytes($dllOut)
-          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
-          $numSec = [BitConverter]::ToUInt16($bytes, $peOff + 6)
-          $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
-          $importRva = [BitConverter]::ToUInt32($bytes, $peOff + 24 + 120)
-          $secOff = $peOff + 24 + $optSize
-          $sections = for ($i = 0; $i -lt $numSec; $i++) {
-            $s = $secOff + ($i * 40)
-            [pscustomobject]@{
-              VSize  = [BitConverter]::ToUInt32($bytes, $s + 8)
-              VA     = [BitConverter]::ToUInt32($bytes, $s + 12)
-              RawSz  = [BitConverter]::ToUInt32($bytes, $s + 16)
-              RawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
+          $lib64 = Join-Path $whDir "Engine\$ver\64\windhawk.lib"
+          $lib32 = Join-Path $whDir "Engine\$ver\32\windhawk.lib"
+          foreach ($lib in @($lib64, $lib32)) {
+            if (-not (Test-Path $lib)) {
+              throw "Windhawk import library not found: $lib"
             }
           }
-          function Convert-RvaToOffset([uint32]$rva) {
-            foreach ($sec in $sections) {
-              $span = [Math]::Max($sec.VSize, $sec.RawSz)
-              if ($rva -ge $sec.VA -and $rva -lt ($sec.VA + $span)) {
-                return [int]($sec.RawPtr + ($rva - $sec.VA))
+          Write-Host "Using API header dir: $apiDir"
+          Write-Host "Using Windhawk libs: $lib64, $lib32"
+
+          $targets = @(
+            @{ Arch = 'x64'; Triple = 'x86_64-w64-mingw32'; Out = $dllOut64; Lib = $lib64 }
+            @{ Arch = 'x86'; Triple = 'i686-w64-mingw32';   Out = $dllOut32; Lib = $lib32 }
+          )
+
+          $results = $targets | ForEach-Object -Parallel {
+            $t = $_
+            $clangArgs = @(
+              '-std=c++23',
+              '-O2',
+              '-s',
+              '-shared',
+              '-DUNICODE',
+              '-D_UNICODE',
+              '-DWINVER=0x0A00',
+              '-D_WIN32_WINNT=0x0A00',
+              '-D_WIN32_IE=0x0A00',
+              '-DNTDDI_VERSION=0x0A000008',
+              '-D__USE_MINGW_ANSI_STDIO=0',
+              '-DWH_MOD',
+              '-I', $using:apiDir,
+              '-include', $using:defsHeader,
+              '-include', 'windhawk_api.h',
+              '-Wno-unused-parameter',
+              '-Wno-missing-field-initializers',
+              '-Wno-cast-function-type-mismatch',
+              '-target', $t.Triple,
+              '-Wl,--export-all-symbols',
+              $t.Lib,
+              $using:srcOut,
+              '-o', $t.Out
+            ) + $using:extraOpts
+
+            Write-Host "[$($t.Arch)] Compiling $($t.Out) ..."
+            & $using:clang @clangArgs
+            [pscustomobject]@{ Arch = $t.Arch; ExitCode = $LASTEXITCODE; Out = $t.Out }
+          } -ThrottleLimit 2
+
+          function Assert-PeImports([string]$DllPath, [string]$Arch) {
+            $bytes = [System.IO.File]::ReadAllBytes($DllPath)
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            $numSec = [BitConverter]::ToUInt16($bytes, $peOff + 6)
+            $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
+            $magic = [BitConverter]::ToUInt16($bytes, $peOff + 24)
+            $importDirOff = if ($magic -eq 0x20B) { 120 } elseif ($magic -eq 0x10B) { 104 } else {
+              throw "[$Arch] Unknown PE magic: 0x$($magic.ToString('X'))"
+            }
+            $importRva = [BitConverter]::ToUInt32($bytes, $peOff + 24 + $importDirOff)
+            $secOff = $peOff + 24 + $optSize
+            $sections = for ($i = 0; $i -lt $numSec; $i++) {
+              $s = $secOff + ($i * 40)
+              [pscustomobject]@{
+                VSize  = [BitConverter]::ToUInt32($bytes, $s + 8)
+                VA     = [BitConverter]::ToUInt32($bytes, $s + 12)
+                RawSz  = [BitConverter]::ToUInt32($bytes, $s + 16)
+                RawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
               }
             }
-            throw "Failed to map PE RVA 0x$($rva.ToString('X')) to file offset"
+            $rvaToOff = {
+              param([uint32]$rva)
+              foreach ($sec in $sections) {
+                $span = [Math]::Max($sec.VSize, $sec.RawSz)
+                if ($rva -ge $sec.VA -and $rva -lt ($sec.VA + $span)) {
+                  return [int]($sec.RawPtr + ($rva - $sec.VA))
+                }
+              }
+              throw "[$Arch] Failed to map PE RVA 0x$($rva.ToString('X')) to file offset"
+            }
+            $imports = @()
+            $pos = & $rvaToOff $importRva
+            while (($nameRva = [BitConverter]::ToUInt32($bytes, $pos + 12)) -ne 0) {
+              $nameOff = & $rvaToOff $nameRva
+              $endOff = $nameOff
+              while ($bytes[$endOff] -ne 0) { $endOff++ }
+              $imports += [System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $endOff - $nameOff)
+              $pos += 20
+            }
+            Write-Host "[$Arch] Imported DLLs: $($imports -join ', ')"
+            if ($imports -notcontains 'windhawk.dll') {
+              throw "[$Arch] Compiled DLL does not import windhawk.dll!"
+            }
+            $badRuntime = $imports | Where-Object { $_ -match '^(libc\+\+|libunwind|libstdc\+\+|libgcc).*\.dll$' }
+            if ($badRuntime) {
+              throw "[$Arch] Unexpected non-Windhawk C++ runtime DLL dependency: $($badRuntime -join ', ')"
+            }
           }
-          $imports = @()
-          $pos = Convert-RvaToOffset $importRva
-          while (($nameRva = [BitConverter]::ToUInt32($bytes, $pos + 12)) -ne 0) {
-            $nameOff = Convert-RvaToOffset $nameRva
-            $endOff = $nameOff
-            while ($bytes[$endOff] -ne 0) { $endOff++ }
-            $imports += [System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $endOff - $nameOff)
-            $pos += 20
-          }
-          Write-Host "Imported DLLs: $($imports -join ', ')"
-          if ($imports -notcontains 'windhawk.dll') {
-            throw "Compiled DLL does not import windhawk.dll!"
-          }
-          $badRuntime = $imports | Where-Object { $_ -match '^(libc\+\+|libunwind|libstdc\+\+|libgcc).*\.dll$' }
-          if ($badRuntime) {
-            throw "Unexpected non-Windhawk C++ runtime DLL dependency: $($badRuntime -join ', ')"
+
+          foreach ($r in $results) {
+            if ($r.ExitCode -ne 0) {
+              throw "clang++ ($($r.Arch)) failed with exit code $($r.ExitCode)"
+            }
+            Assert-PeImports $r.Out $r.Arch
           }
 
           $meta = [ordered]@{
@@ -184,6 +211,8 @@ jobs:
             sha             = $env:GITHUB_SHA
             shortSha        = $shortSha
             dllName         = $dllName
+            assetX64        = $assetX64
+            assetX86        = $assetX86
             include         = $includes
             windhawkVersion = $ver
             builtAt         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -191,7 +220,8 @@ jobs:
           $metaPath = Join-Path $outDir "meta.json"
           [System.IO.File]::WriteAllText($metaPath, ($meta | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
 
-          "DLL_NAME=$dllName" >> $env:GITHUB_ENV
+          "ASSET_X64=$assetX64" >> $env:GITHUB_ENV
+          "ASSET_X86=$assetX86" >> $env:GITHUB_ENV
           "MOD_VERSION=$modVersion" >> $env:GITHUB_ENV
           "SHORT_SHA=$shortSha" >> $env:GITHUB_ENV
 
@@ -203,27 +233,29 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
           $outDir = Join-Path $env:RUNNER_TEMP "out"
-          $dllPath = Join-Path $outDir $env:DLL_NAME
+          $dllPath64 = Join-Path $outDir $env:ASSET_X64
+          $dllPath32 = Join-Path $outDir $env:ASSET_X86
           $srcPath = Join-Path $outDir "local@mac-island-dock-fork.wh.cpp"
           $metaPath = Join-Path $outDir "meta.json"
-          $notes = "Precompiled ``local@mac-island-dock-fork`` v$($env:MOD_VERSION) (commit ``$($env:SHORT_SHA)``), built with Windhawk $($env:WINDHAWK_VERSION) (x64)."
+          $notes = "Precompiled ``local@mac-island-dock-fork`` v$($env:MOD_VERSION) (commit ``$($env:SHORT_SHA)``), built with Windhawk $($env:WINDHAWK_VERSION) (x64 + x86)."
 
           gh release view $tag --json tagName 2>$null | Out-Null
           $exists = ($LASTEXITCODE -eq 0)
 
           if ($exists) {
+            $keep = @($env:ASSET_X64, $env:ASSET_X86)
             $oldDlls = (gh release view $tag --json assets | ConvertFrom-Json).assets |
-              Where-Object { $_.name -like '*.dll' -and $_.name -ne $env:DLL_NAME }
+              Where-Object { $_.name -like '*.dll' -and $keep -notcontains $_.name }
             foreach ($asset in $oldDlls) {
               gh release delete-asset $tag $asset.name --yes
               if ($LASTEXITCODE -ne 0) { throw "Failed to delete old asset $($asset.name)" }
             }
-            gh release upload $tag $dllPath $srcPath $metaPath --clobber
+            gh release upload $tag $dllPath64 $dllPath32 $srcPath $metaPath --clobber
             if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets" }
             gh release edit $tag --target $env:GITHUB_SHA --title "Mac Island & Dock (Fork) Latest" --notes $notes
             if ($LASTEXITCODE -ne 0) { throw "Failed to edit release" }
           } else {
-            gh release create $tag $dllPath $srcPath $metaPath `
+            gh release create $tag $dllPath64 $dllPath32 $srcPath $metaPath `
               --target $env:GITHUB_SHA `
               --title "Mac Island & Dock (Fork) Latest" `
               --notes $notes
