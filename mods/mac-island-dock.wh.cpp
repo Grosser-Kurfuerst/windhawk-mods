@@ -5619,6 +5619,7 @@ struct DockIcon {
     winrt::weak_ref<FrameworkElement> button;
     // The icon image inside it, used to line the icon up with the dock.
     winrt::weak_ref<FrameworkElement> image;
+    Media::TransformGroup transforms{nullptr};
     Media::ScaleTransform scale{nullptr};
     Media::TranslateTransform lift{nullptr};
     // Eased towards the size the mouse position asks for, times the dock's
@@ -7513,11 +7514,13 @@ void RescanDockIcons() {
         if (auto image = FindByName(button, L"Icon")) {
             icon.image = winrt::make_weak(image);
         }
-        Media::TransformGroup transforms;
-        transforms.Children().Append(icon.scale = Media::ScaleTransform());
-        transforms.Children().Append(icon.lift = Media::TranslateTransform());
+        icon.transforms = Media::TransformGroup();
+        icon.transforms.Children().Append(icon.scale = Media::ScaleTransform());
+        icon.transforms.Children().Append(icon.lift =
+                                              Media::TranslateTransform());
         if (AnimatesIcons()) {
-            SetStyled(button, UIElement::RenderTransformProperty(), transforms);
+            SetStyled(button, UIElement::RenderTransformProperty(),
+                      icon.transforms);
         }
         // The scaling origin is set in pixels on the scale itself (see
         // OnRendering), so the relative origin stays at the corner.
@@ -8207,6 +8210,21 @@ bool OnRenderingUnsafe(double now, double dt) {
         }
         const double appear = std::max(icon.appear, 0.0);
         const double drawnScale = icon.magnification * base * appear;
+        if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+            if (icon.transforms &&
+                winrt::Windows::Foundation::IInspectable(
+                    item.button.RenderTransform()) !=
+                    winrt::Windows::Foundation::IInspectable(icon.transforms)) {
+                SetStyled(item.button, UIElement::RenderTransformProperty(),
+                          icon.transforms);
+                SetStyled(
+                    item.button, UIElement::RenderTransformOriginProperty(),
+                    winrt::box_value(winrt::Windows::Foundation::Point{0, 0}));
+            }
+            if (icon.clip && item.button.Clip() != icon.clip) {
+                SetStyled(item.button, UIElement::ClipProperty(), icon.clip);
+            }
+        }
         icon.scale.CenterX(item.buttonWidth / 2);
         icon.scale.CenterY(originY);
         icon.scale.ScaleX(drawnScale);
@@ -9232,7 +9250,29 @@ void CheckDockItems() {
         return;
     }
     const int count = Media::VisualTreeHelper::GetChildrenCount(repeater);
-    if (count != g_dockItemCount) {
+    bool changed =
+        count != g_dockItemCount ||
+        std::any_of(g_dockIcons.begin(), g_dockIcons.end(),
+                    [](const DockIcon& icon) { return !icon.button.get(); });
+    if (!changed) {
+        for (int i = 0; i < count; i++) {
+            auto child = Media::VisualTreeHelper::GetChild(repeater, i)
+                             .try_as<FrameworkElement>();
+            if (!child) {
+                continue;
+            }
+            const auto cls = winrt::get_class_name(child);
+            if ((cls == L"Taskbar.TaskListButton" ||
+                 cls == L"Taskbar.ExperienceToggleButton" ||
+                 cls == L"Taskbar.SearchBoxButton" ||
+                 cls == L"Taskbar.AugmentedEntryPointButton") &&
+                !FindDockIcon(child)) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) {
         g_dockItemCount = count;
         RescanDockIcons();
         WatchBadgesAndPublish();
