@@ -9895,6 +9895,11 @@ void WINAPI CSecondaryTray_InitModelAndHost_Hook(void* pThis,
     HWND taskbarWnd = CSecondaryTray_GetTrayWindow_Original(pThis);
     ApplyToTaskbar(taskbarWnd, GetSecondaryTaskbarXamlRoot(taskbarWnd), false);
     SubclassTaskbars();
+    // Secondary taskbar XAML templates (e.g. TaskbarBackground) may finish
+    // expanding shortly after InitModelAndHost; schedule a deferred restyle.
+    if (HWND mainTaskbar = FindCurrentProcessTaskbarWnd()) {
+        SetTimer(mainTaskbar, kDisplayRestyleTimerId, 500, nullptr);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -12571,10 +12576,19 @@ LRESULT CALLBACK TaskbarSubclassProc(HWND hWnd,
         ((IsDock() && wcscmp((PCWSTR)lParam, L"ImmersiveColorSet") == 0) ||
          ((SlidesItself() || AppsTaskbarEffects()) &&
           wcscmp((PCWSTR)lParam, L"TraySettings") == 0));
-    if ((uMsg == WM_DISPLAYCHANGE || displayChanged || colorsChanged) &&
+    const bool resumed =
+        uMsg == WM_POWERBROADCAST &&
+        (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND ||
+         wParam == PBT_APMRESUMECRITICAL);
+    if ((uMsg == WM_DISPLAYCHANGE || displayChanged || colorsChanged ||
+         resumed) &&
         !g_unloading) {
         if (hWnd == FindCurrentProcessTaskbarWnd()) {
-            SetTimer(hWnd, kDisplayRestyleTimerId, 200, nullptr);
+            const UINT delay = resumed ? 1000
+                               : (uMsg == WM_DISPLAYCHANGE || displayChanged)
+                                     ? 500
+                                     : 200;
+            SetTimer(hWnd, kDisplayRestyleTimerId, delay, nullptr);
         }
     }
     // (The mod's own: not for explorer.)
