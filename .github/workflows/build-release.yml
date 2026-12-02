@@ -92,7 +92,6 @@ jobs:
           )
 
           $clang = Join-Path $whDir "Compiler\bin\clang++.exe"
-          $objdump = Join-Path $whDir "Compiler\bin\llvm-objdump.exe"
           $engineDll = Join-Path $whDir "Engine\$ver\64\windhawk.dll"
 
           $apiHeader = Get-ChildItem -Path $whDir -Recurse -Filter "windhawk_api.h" | Select-Object -First 1
@@ -136,8 +135,40 @@ jobs:
             throw "clang++ failed with exit code $LASTEXITCODE"
           }
 
-          # Verify imported DLLs: must import windhawk.dll and no non-system C++ runtime DLLs
-          $imports = & $objdump -p $dllOut | Select-String 'DLL Name:' | ForEach-Object { ($_ -split 'DLL Name:\s*')[1].Trim() }
+          # Verify imported DLLs via PE32+ import table (no external objdump/dumpbin required)
+          $bytes = [System.IO.File]::ReadAllBytes($dllOut)
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $numSec = [BitConverter]::ToUInt16($bytes, $peOff + 6)
+          $optSize = [BitConverter]::ToUInt16($bytes, $peOff + 20)
+          $importRva = [BitConverter]::ToUInt32($bytes, $peOff + 24 + 120)
+          $secOff = $peOff + 24 + $optSize
+          $sections = for ($i = 0; $i -lt $numSec; $i++) {
+            $s = $secOff + ($i * 40)
+            [pscustomobject]@{
+              VSize  = [BitConverter]::ToUInt32($bytes, $s + 8)
+              VA     = [BitConverter]::ToUInt32($bytes, $s + 12)
+              RawSz  = [BitConverter]::ToUInt32($bytes, $s + 16)
+              RawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
+            }
+          }
+          function Convert-RvaToOffset([uint32]$rva) {
+            foreach ($sec in $sections) {
+              $span = [Math]::Max($sec.VSize, $sec.RawSz)
+              if ($rva -ge $sec.VA -and $rva -lt ($sec.VA + $span)) {
+                return [int]($sec.RawPtr + ($rva - $sec.VA))
+              }
+            }
+            throw "Failed to map PE RVA 0x$($rva.ToString('X')) to file offset"
+          }
+          $imports = @()
+          $pos = Convert-RvaToOffset $importRva
+          while (($nameRva = [BitConverter]::ToUInt32($bytes, $pos + 12)) -ne 0) {
+            $nameOff = Convert-RvaToOffset $nameRva
+            $endOff = $nameOff
+            while ($bytes[$endOff] -ne 0) { $endOff++ }
+            $imports += [System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $endOff - $nameOff)
+            $pos += 20
+          }
           Write-Host "Imported DLLs: $($imports -join ', ')"
           if ($imports -notcontains 'windhawk.dll') {
             throw "Compiled DLL does not import windhawk.dll!"
