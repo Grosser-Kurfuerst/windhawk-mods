@@ -5617,6 +5617,7 @@ struct DockIcon {
     // own icon as big as it's shown magnified, in place of the taskbar's
     // small one, which is put back when the mod lets go (see UseBigIcon).
     bool app = false;
+    bool templateReady = false;
     Media::ImageSource bigSource{nullptr};
     Media::ImageSource ownSource{nullptr};
     std::wstring ownAppId;
@@ -7343,32 +7344,84 @@ size_t DockSeparatorIndex(const std::vector<int>& kinds) {
     return kinds.size();
 }
 
-// Finds the dock's buttons and prepares the ones it hasn't seen yet. Called
-// again whenever the number of buttons changes.
-void RescanDockIcons() {
-    auto frame = g_dock.frame.get();
-    if (!frame) {
+// Finds the taskbar's interactive buttons without descending into buttons
+// themselves, the system tray, or the taskbar background.
+void FindDockButtons(FrameworkElement const& root,
+                     std::vector<FrameworkElement>& found,
+                     int depth = 0) {
+    if (depth > 14) {
         return;
     }
+    const int count = Media::VisualTreeHelper::GetChildrenCount(root);
+    for (int i = 0; i < count; i++) {
+        auto child = Media::VisualTreeHelper::GetChild(root, i)
+                         .try_as<FrameworkElement>();
+        if (!child) {
+            continue;
+        }
+        const auto className = winrt::get_class_name(child);
+        if (className == L"Taskbar.TaskListButton" ||
+            className == L"Taskbar.ExperienceToggleButton" ||
+            className == L"Taskbar.SearchBoxButton" ||
+            className == L"Taskbar.AugmentedEntryPointButton") {
+            found.push_back(child);
+        } else if (className != L"SystemTray.SystemTrayFrame" &&
+                   className != L"Taskbar.TaskbarBackground") {
+            FindDockButtons(child, found, depth + 1);
+        }
+    }
+}
 
+void SetupDockIconTemplate(DockIcon& icon, FrameworkElement const& button) {
+    if (Media::VisualTreeHelper::GetChildrenCount(button) <= 0) {
+        return;
+    }
+    if (auto image = FindByName(button, L"Icon")) {
+        icon.image = winrt::make_weak(image);
+    }
+    const bool watched =
+        std::any_of(g_watchedButtons.begin(), g_watchedButtons.end(),
+                    [&](const auto& weak) { return weak.get() == button; });
+    if (!watched && icon.app) {
+        g_watchedButtons.push_back(winrt::make_weak(button));
+        WatchRunningState(button);
+    }
+    if (g_settings.dotIndicator && IsDock()) {
+        MakeDots(icon, button);
+    }
+
+    // No highlight behind the icon on hover or for the active app, nor
+    // the plate stacked behind it for an app with more windows, like on
+    // macOS. Hidden rather than recolored, because the button's visual
+    // states set their color.
+    std::vector<FrameworkElement> highlights;
+    if (AnimatesIcons()) {
+        FindAllUnder(button, L"BackgroundElement", {}, highlights);
+        FindAllUnder(button, L"MultiWindowElement", {}, highlights);
+    }
+    for (const auto& highlight : highlights) {
+        SetStyled(highlight, UIElement::VisibilityProperty(),
+                  winrt::box_value(Visibility::Collapsed));
+    }
+    icon.templateReady = true;
+}
+
+// Finds the dock's buttons and prepares the ones it hasn't seen yet. Called
+// again whenever the taskbar's buttons change or finish applying templates.
+void RescanDockIcons(const std::vector<FrameworkElement>& buttons) {
     std::erase_if(g_dock.icons, [](const DockIcon& icon) {
         return !icon.button.get();
     });
-
-    std::vector<FrameworkElement> buttons;
-    FindAllUnder(frame, nullptr,
-                 {L"Taskbar.TaskListButton", L"Taskbar.ExperienceToggleButton",
-                  L"Taskbar.SearchBoxButton",
-                  L"Taskbar.AugmentedEntryPointButton"},
-                 buttons);
-
     // A button that comes once the dock is set up is an app opening: it
     // grows in (not the ones there from the start).
     const bool opening =
         g_dock.itemCount >= 0 && NowSeconds() - g_dock.since > 1;
     bool added = false;
     for (const auto& button : buttons) {
-        if (FindDockIcon(button)) {
+        if (DockIcon* existing = FindDockIcon(button)) {
+            if (!existing->templateReady) {
+                SetupDockIconTemplate(*existing, button);
+            }
             continue;
         }
 
@@ -7377,9 +7430,6 @@ void RescanDockIcons() {
         // and replacing its transform breaks that.
         DockIcon icon;
         icon.button = winrt::make_weak(button);
-        if (auto image = FindByName(button, L"Icon")) {
-            icon.image = winrt::make_weak(image);
-        }
         Media::TransformGroup transforms;
         transforms.Children().Append(icon.scale = Media::ScaleTransform());
         transforms.Children().Append(icon.lift = Media::TranslateTransform());
@@ -7399,32 +7449,7 @@ void RescanDockIcons() {
             added = true;
         }
         g_dock.icons.push_back(icon);
-        DockIcon& newIcon = g_dock.icons.back();
-
-        const bool watched =
-            std::any_of(g_watchedButtons.begin(), g_watchedButtons.end(),
-                        [&](const auto& weak) { return weak.get() == button; });
-        if (!watched && newIcon.app) {
-            g_watchedButtons.push_back(winrt::make_weak(button));
-            WatchRunningState(button);
-        }
-        if (g_settings.dotIndicator && IsDock()) {
-            MakeDots(newIcon, button);
-        }
-
-        // No highlight behind the icon on hover or for the active app, nor
-        // the plate stacked behind it for an app with more windows, like on
-        // macOS. Hidden rather than recolored, because the button's visual
-        // states set their color.
-        std::vector<FrameworkElement> highlights;
-        if (AnimatesIcons()) {
-            FindAllUnder(button, L"BackgroundElement", {}, highlights);
-            FindAllUnder(button, L"MultiWindowElement", {}, highlights);
-        }
-        for (const auto& highlight : highlights) {
-            SetStyled(highlight, UIElement::VisibilityProperty(),
-                      winrt::box_value(Visibility::Collapsed));
-        }
+        SetupDockIconTemplate(g_dock.icons.back(), button);
     }
     if (added && AnimatesIcons()) {
         StartRendering();
@@ -9115,14 +9140,34 @@ void RestoreDockIcon(DockIcon& icon) {
 }
 
 void CheckDockItems() {
-    auto repeater = g_dock.repeater.get();
-    if (!repeater) {
+    auto frame = g_dock.frame.get();
+    if (!frame) {
         return;
     }
-    const int count = Media::VisualTreeHelper::GetChildrenCount(repeater);
-    if (count != g_dock.itemCount) {
+    std::vector<FrameworkElement> buttons;
+    FindDockButtons(frame, buttons);
+
+    auto repeater = g_dock.repeater.get();
+    const int count =
+        repeater ? Media::VisualTreeHelper::GetChildrenCount(repeater)
+                 : (int)buttons.size();
+    const bool changed =
+        count != g_dock.itemCount ||
+        std::any_of(g_dock.icons.begin(), g_dock.icons.end(),
+                    [](const DockIcon& icon) {
+                        auto button = icon.button.get();
+                        return !button ||
+                               (!icon.templateReady &&
+                                Media::VisualTreeHelper::GetChildrenCount(
+                                    button) > 0);
+                    }) ||
+        std::any_of(buttons.begin(), buttons.end(),
+                    [](const FrameworkElement& button) {
+                        return !FindDockIcon(button);
+                    });
+    if (changed) {
         g_dock.itemCount = count;
-        RescanDockIcons();
+        RescanDockIcons(buttons);
         WatchBadgesAndPublish();
     }
 }
