@@ -8340,6 +8340,80 @@ bool OnRenderingUnsafe(double now, double dt) {
     }
     busy = busy || moving;
 
+    // TEMPORARY DIAGNOSTIC: log live button & transform state while mouse is
+    // over the taskbar (throttled to every 2s).
+    static double s_diagLastLog = 0;
+    if (mouseY >= 0 && mouseY <= clientHeight + 2 && mouseX >= 0 &&
+        mouseX <= clientWidth && now - s_diagLastLog > 2.0) {
+        s_diagLastLog = now;
+        Safely(L"Dock diag", [&] {
+            std::vector<FrameworkElement> liveBtns;
+            FindDockButtons(frame, liveBtns);
+            Wh_Log(L"[DIAG] main=%d hov=%d live=%zu icons=%zu placed=%zu mouse=(%.1f,%.1f) lr=(%.1f,%.1f) cw=%.1f",
+                   (int)g_dockIsMain, (int)hovering, liveBtns.size(),
+                   g_dockIcons.size(), placed.size(), mouseX, mouseY, left,
+                   right, clientWidth);
+            for (size_t i = 0; i < liveBtns.size(); i++) {
+                const auto& btn = liveBtns[i];
+                DockIcon* di = FindDockIcon(btn);
+                const Placed* pl = nullptr;
+                for (const auto& p : placed) {
+                    if (p.button == btn) {
+                        pl = &p;
+                        break;
+                    }
+                }
+                const auto cls = winrt::get_class_name(btn);
+                const auto appId = GetButtonAppId(btn);
+                double ox = -9999;
+                if (auto par = Media::VisualTreeHelper::GetParent(btn)
+                                   .try_as<UIElement>()) {
+                    const auto off = btn.ActualOffset();
+                    ox = par.TransformToVisual(nullptr)
+                             .TransformPoint({off.x, off.y})
+                             .X;
+                }
+                int rtSame = -1;
+                if (di && di->transforms) {
+                    rtSame =
+                        (winrt::Windows::Foundation::IInspectable(
+                             btn.RenderTransform()) ==
+                         winrt::Windows::Foundation::IInspectable(
+                             di->transforms))
+                            ? 1
+                            : 0;
+                }
+                int visState = 0;
+                float vSx = -1, vOx = -1;
+                int hasImpl = -1;
+                try {
+                    auto vis =
+                        Hosting::ElementCompositionPreview::GetElementVisual(
+                            btn);
+                    vSx = vis.Scale().x;
+                    vOx = vis.Offset().x;
+                    hasImpl = vis.ImplicitAnimations() ? 1 : 0;
+                    visState = 1;
+                } catch (...) {
+                    visState = -1;
+                }
+                double bgVis = -1;
+                if (auto bg = FindByName(btn, L"BackgroundElement")) {
+                    bgVis = (double)(int)bg.Visibility();
+                }
+                Wh_Log(L"[DIAG]  [%zu] cls=%s app=%s inI=%d tpl=%d inP=%d w=%.1f ox=%.1f vis=%d bgV=%.0f rt=%d mag=%.2f lx=%.1f ct=%.1f it=%.1f et=%.1f er=%.1f vOk=%d vSx=%.2f vOx=%.1f impl=%d",
+                       i, cls.c_str(), appId.c_str(), di ? 1 : 0,
+                       di ? (int)di->templateReady : -1, pl ? 1 : 0,
+                       btn.ActualWidth(), ox, (int)btn.Visibility(), bgVis,
+                       rtSame, di ? di->magnification : -1.0,
+                       (di && di->lift) ? di->lift.X() : -999.0,
+                       pl ? pl->contentTop : -1.0, pl ? pl->iconTop : -1.0,
+                       di ? di->extrasTop : -1.0, di ? di->extrasRight : -1.0,
+                       visState, vSx, vOx, hasImpl);
+            }
+        });
+    }
+
     // The transparent taskbar takes the mouse around its apps, magnified
     // ones included (in steps, not set again every frame), and puts its
     // shadow behind them.
@@ -9295,6 +9369,9 @@ void CheckDockItems() {
                         return !FindDockIcon(button);
                     });
     if (changed) {
+        Wh_Log(L"[DIAG] CheckDockItems main=%d live=%zu icons=%zu cnt=%d->%d",
+               (int)g_dockIsMain, buttons.size(), g_dockIcons.size(),
+               g_dockItemCount, count);
         g_dockItemCount = count;
         RescanDockIcons(buttons);
         WatchBadgesAndPublish();
