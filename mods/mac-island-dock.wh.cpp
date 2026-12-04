@@ -155746,6 +155746,14 @@ void Island::WatchTrayAppWindows(const TrayIcon& icon) {
                 m_position.y + (LONG)(m_pill.bottom + kPanelGap * m_scale)};
         }
     }
+    if (m_trayAppAnchor.x < 0) {
+        RECT panelRect{};
+        if (m_trayListPanel.CellOnScreen(icon.key, &panelRect)) {
+            m_trayAppAnchor = {
+                (panelRect.left + panelRect.right) / 2,
+                panelRect.bottom + (LONG)(kPanelGap * m_scale)};
+        }
+    }
     // (Not without the app's process: the hooks would see every app's
     // windows.)
     if (m_trayAppAnchor.x < 0 || !icon.processId) {
@@ -156834,7 +156842,12 @@ void Island::ClickTrayIcon(const std::wstring& key, UINT msg) {
     switch (msg) {
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK:
+            SendToTrayIcon(key, msg);
+            break;
         case WM_RBUTTONDOWN:
+            if (icon) {
+                WatchTrayAppWindows(*icon);
+            }
             SendToTrayIcon(key, msg);
             break;
         case WM_LBUTTONUP:
@@ -156855,6 +156868,9 @@ void Island::ClickTrayIcon(const std::wstring& key, UINT msg) {
             }
             break;
         case WM_RBUTTONUP:
+            if (icon) {
+                WatchTrayAppWindows(*icon);
+            }
             SendToTrayIcon(key, WM_RBUTTONUP);
             if (reaches) {
                 // (How it was told, for a menu that misbehaves.)
