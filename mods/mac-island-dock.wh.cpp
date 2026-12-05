@@ -8384,7 +8384,7 @@ bool OnRenderingUnsafe(double now, double dt) {
                             : 0;
                 }
                 int visState = 0;
-                float vSx = -1, vOx = -1;
+                float vSx = -1, vOx = -1, m11 = -1, m41 = -9999;
                 int hasImpl = -1;
                 try {
                     auto vis =
@@ -8392,24 +8392,39 @@ bool OnRenderingUnsafe(double now, double dt) {
                             btn);
                     vSx = vis.Scale().x;
                     vOx = vis.Offset().x;
+                    auto mat = vis.TransformMatrix();
+                    m11 = mat.m11;
+                    m41 = mat.m41;
                     hasImpl = vis.ImplicitAnimations() ? 1 : 0;
                     visState = 1;
                 } catch (...) {
                     visState = -1;
                 }
+                float fSx = -1, fTx = -9999;
+                try {
+                    fSx = btn.Scale().x;
+                    fTx = btn.Translation().x;
+                } catch (...) {
+                }
+                float tbX = -9999, tbW = -1;
+                try {
+                    auto tb = btn.TransformToVisual(frame).TransformBounds(
+                        {0, 0, (float)btn.ActualWidth(),
+                         (float)btn.ActualHeight()});
+                    tbX = tb.X;
+                    tbW = tb.Width;
+                } catch (...) {
+                }
                 double bgVis = -1;
                 if (auto bg = FindByName(btn, L"BackgroundElement")) {
                     bgVis = (double)(int)bg.Visibility();
                 }
-                Wh_Log(L"[DIAG]  [%zu] cls=%s app=%s inI=%d tpl=%d inP=%d w=%.1f ox=%.1f vis=%d bgV=%.0f rt=%d mag=%.2f lx=%.1f ct=%.1f it=%.1f et=%.1f er=%.1f vOk=%d vSx=%.2f vOx=%.1f impl=%d",
-                       i, cls.c_str(), appId.c_str(), di ? 1 : 0,
-                       di ? (int)di->templateReady : -1, pl ? 1 : 0,
-                       btn.ActualWidth(), ox, (int)btn.Visibility(), bgVis,
-                       rtSame, di ? di->magnification : -1.0,
-                       (di && di->lift) ? di->lift.X() : -999.0,
-                       pl ? pl->contentTop : -1.0, pl ? pl->iconTop : -1.0,
-                       di ? di->extrasTop : -1.0, di ? di->extrasRight : -1.0,
-                       visState, vSx, vOx, hasImpl);
+                Wh_Log(L"[DIAG]  [%zu] app=%s ox=%.1f rt=%d mag=%.2f appV=%.2f sx=%.2f lx=%.1f tb=(%.1f,%.1f) mat=(%.2f,%.1f) fac=(%.2f,%.1f) vSx=%.2f impl=%d bgV=%.0f",
+                       i, appId.c_str(), ox, rtSame,
+                       di ? di->magnification : -1.0, di ? di->appear : -1.0,
+                       (di && di->scale) ? di->scale.ScaleX() : -1.0,
+                       (di && di->lift) ? di->lift.X() : -999.0, tbX, tbW, m11,
+                       m41, fSx, fTx, vSx, hasImpl, bgVis);
             }
         });
     }
