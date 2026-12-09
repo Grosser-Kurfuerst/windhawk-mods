@@ -5602,8 +5602,7 @@ struct DockIcon {
     winrt::weak_ref<FrameworkElement> button;
     // The icon image inside it, used to line the icon up with the dock.
     winrt::weak_ref<FrameworkElement> image;
-    Media::ScaleTransform scale{nullptr};
-    Media::TranslateTransform lift{nullptr};
+    Media::CompositeTransform transform{nullptr};
     // Eased towards the size the mouse position asks for, times the dock's
     // icon size over the taskbar's (dockIconSize; 1 on the transparent
     // taskbar).
@@ -7430,13 +7429,12 @@ void RescanDockIcons(const std::vector<FrameworkElement>& buttons) {
         // and replacing its transform breaks that.
         DockIcon icon;
         icon.button = winrt::make_weak(button);
-        Media::TransformGroup transforms;
-        transforms.Children().Append(icon.scale = Media::ScaleTransform());
-        transforms.Children().Append(icon.lift = Media::TranslateTransform());
+        icon.transform = Media::CompositeTransform();
         if (AnimatesIcons()) {
-            SetStyled(button, UIElement::RenderTransformProperty(), transforms);
-            // The scaling origin is set in pixels on the scale itself (see
-            // OnRendering), so the relative origin stays at the corner.
+            SetStyled(button, UIElement::RenderTransformProperty(),
+                      icon.transform);
+            // The scaling origin is set in pixels on the transform itself (see
+            // OnRenderingUnsafe), so the relative origin stays at the corner.
             SetStyled(button, UIElement::RenderTransformOriginProperty(),
                       winrt::box_value(winrt::Windows::Foundation::Point{0, 0}));
             // (Its room in the row, set each frame.)
@@ -8096,10 +8094,25 @@ bool OnRenderingUnsafe(double now, double dt) {
         }
         const double appear = std::max(icon.appear, 0.0);
         const double drawnScale = icon.magnification * base * appear;
-        icon.scale.CenterX(item.buttonWidth / 2);
-        icon.scale.CenterY(originY);
-        icon.scale.ScaleX(drawnScale);
-        icon.scale.ScaleY(drawnScale);
+        const bool dragging = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (!dragging && icon.transform) {
+            if (winrt::Windows::Foundation::IInspectable(
+                    item.button.RenderTransform()) !=
+                winrt::Windows::Foundation::IInspectable(icon.transform)) {
+                SetStyled(item.button, UIElement::RenderTransformProperty(),
+                          icon.transform);
+                SetStyled(
+                    item.button, UIElement::RenderTransformOriginProperty(),
+                    winrt::box_value(winrt::Windows::Foundation::Point{0, 0}));
+            }
+            if (icon.clip && item.button.Clip() != icon.clip) {
+                SetStyled(item.button, UIElement::ClipProperty(), icon.clip);
+            }
+        }
+        icon.transform.CenterX(item.buttonWidth / 2);
+        icon.transform.CenterY(originY);
+        icon.transform.ScaleX(drawnScale);
+        icon.transform.ScaleY(drawnScale);
         if (icon.overlayKeep) {
             const double keep =
                 icon.overlayCounted || drawnScale <= 0.01 ? 1 : 1 / drawnScale;
@@ -8115,7 +8128,7 @@ bool OnRenderingUnsafe(double now, double dt) {
         // after its scale changed: see g_dock.scaleChangedAt).
         if (!std::isnan(icon.lastCenter) &&
             std::fabs(item.restCenter - icon.lastCenter) > 0.5 &&
-            !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) &&
+            !dragging &&
             now - g_dock.scaleChangedAt > kDockScaleSettleSeconds) {
             icon.slide += icon.lastCenter - item.restCenter;
         }
@@ -8128,7 +8141,7 @@ bool OnRenderingUnsafe(double now, double dt) {
         const double center =
             item.restCenter + before + item.grow / 2 - rowGrow / 2 + icon.slide;
         before += item.grow;
-        icon.lift.X(center - item.center);
+        icon.transform.TranslateX(center - item.center);
 
         // The bounce uses what's left above the (possibly magnified) icon.
         const double bounceRoom =
@@ -8137,7 +8150,7 @@ bool OnRenderingUnsafe(double now, double dt) {
             dock ? std::min(item.width * kDockBounce, bounceRoom)
                  : std::min({item.iconHeight * 0.6, 14.0, bounceRoom});
         const double bounce = BounceOffset(icon, now, bounceHeight);
-        icon.lift.Y(align + bounce);
+        icon.transform.TranslateY(align + bounce);
         if (icon.bounceStart) {
             moving = true;
         }
