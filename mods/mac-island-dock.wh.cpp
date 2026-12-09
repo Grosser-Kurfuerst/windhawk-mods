@@ -8310,6 +8310,252 @@ bool OnRenderingUnsafe(double now, double dt) {
         }
     }
 
+    // TEMPORARY DIAGNOSTIC LOGGING — remove after capturing frozen icon state.
+    static HWND s_diagHoverWnd = nullptr;
+    static int s_diagHoverFrames = 0;
+    static double s_lastDiagAt = 0;
+    if (hovering) {
+        if (s_diagHoverWnd != g_dock.wnd) {
+            s_diagHoverWnd = g_dock.wnd;
+            s_diagHoverFrames = 1;
+        } else {
+            s_diagHoverFrames++;
+        }
+    } else if (s_diagHoverWnd == g_dock.wnd) {
+        s_diagHoverWnd = nullptr;
+        s_diagHoverFrames = 0;
+    }
+    if (hovering && s_diagHoverFrames >= 10 && now - s_lastDiagAt >= 2.0) {
+        s_lastDiagAt = now;
+        try {
+            std::vector<FrameworkElement> liveButtons;
+            FindDockButtons(frame, liveButtons);
+            Wh_Log(L"[DIAG] main=%d hov=%d frm=%d live=%zu icons=%zu placed=%zu "
+                   L"mouse=(%.1f,%.1f) lr=(%.1f,%.1f) cw=%.1f",
+                   (int)g_dock.isMain, (int)hovering, s_diagHoverFrames,
+                   liveButtons.size(), g_dock.icons.size(), placed.size(),
+                   mouseX, mouseY, left, right, clientWidth);
+            for (const auto& lb : liveButtons) {
+                if (!FindDockIcon(lb)) {
+                    double lox = -99999.0;
+                    if (auto lp = Media::VisualTreeHelper::GetParent(lb)
+                                      .try_as<UIElement>()) {
+                        const auto loff = lb.ActualOffset();
+                        lox = lp.TransformToVisual(nullptr)
+                                  .TransformPoint({loff.x, loff.y})
+                                  .X;
+                    }
+                    Wh_Log(L"[DIAG]  UNTRACKED cls=%s app=%s vis=%d w=%.1f "
+                           L"ox=%.1f ch=%d",
+                           winrt::get_class_name(lb).c_str(),
+                           GetButtonAppId(lb).c_str(), (int)lb.Visibility(),
+                           lb.ActualWidth(), lox,
+                           Media::VisualTreeHelper::GetChildrenCount(lb));
+                }
+            }
+            auto dumpNodeVisual = [&](const wchar_t* tag, int idx,
+                                      FrameworkElement const& el) {
+                try {
+                    const auto cls = winrt::get_class_name(el);
+                    const auto name = el.Name();
+                    const auto off = el.ActualOffset();
+                    std::wstring rtCls = L"null";
+                    if (auto rtObj = el.RenderTransform()) {
+                        rtCls = winrt::get_class_name(rtObj).c_str();
+                    }
+                    wchar_t elClipBuf[64] = L"null";
+                    try {
+                        if (auto ec = el.Clip()) {
+                            const auto er = ec.Rect();
+                            swprintf_s(elClipBuf, L"(%.1f,%.1f,%.1f,%.1f)",
+                                       er.X, er.Y, er.Width, er.Height);
+                        }
+                    } catch (...) {
+                    }
+                    float m11 = 0, m41 = 0, vSx = 0, vOx = 0, vOy = 0;
+                    int impl = -1;
+                    std::wstring vClipCls = L"null";
+                    try {
+                        auto vis = Hosting::ElementCompositionPreview::
+                            GetElementVisual(el);
+                        const auto mat = vis.TransformMatrix();
+                        m11 = mat.m11;
+                        m41 = mat.m41;
+                        vSx = vis.Scale().x;
+                        const auto vo = vis.Offset();
+                        vOx = vo.x;
+                        vOy = vo.y;
+                        impl = vis.ImplicitAnimations() ? 1 : 0;
+                        if (auto vc = vis.Clip()) {
+                            vClipCls = winrt::get_class_name(vc).c_str();
+                        }
+                    } catch (...) {
+                    }
+                    float facS = 0, facT = 0;
+                    try {
+                        facS = el.Scale().x;
+                        facT = el.Translation().x;
+                    } catch (...) {
+                    }
+                    Wh_Log(L"[DIAG]    %s[%d] cls=%s name=%s vis=%d op=%.2f "
+                           L"sz=(%.1f,%.1f) off=(%.1f,%.1f) rt=%s elClip=%s "
+                           L"vClip=%s mat=(%.2f,%.1f) vS=%.2f vO=(%.1f,%.1f) "
+                           L"impl=%d fac=(%.2f,%.1f)",
+                           tag, idx, cls.c_str(), name.c_str(),
+                           (int)el.Visibility(), el.Opacity(),
+                           el.ActualWidth(), el.ActualHeight(), off.x, off.y,
+                           rtCls.c_str(), elClipBuf, vClipCls.c_str(), m11, m41,
+                           vSx, vOx, vOy, impl, facS, facT);
+                } catch (...) {
+                }
+            };
+            auto dumpSubtree = [&](auto&& self, FrameworkElement const& el,
+                                   int depth, int& budget) -> void {
+                if (depth > 3 || budget <= 0) {
+                    return;
+                }
+                budget--;
+                dumpNodeVisual(L"SUB", depth, el);
+                const int cnt = Media::VisualTreeHelper::GetChildrenCount(el);
+                for (int c = 0; c < cnt && budget > 0; c++) {
+                    if (auto ch = Media::VisualTreeHelper::GetChild(el, c)
+                                      .try_as<FrameworkElement>()) {
+                        self(self, ch, depth + 1, budget);
+                    }
+                }
+            };
+            for (size_t idx = 0; idx < g_dock.icons.size(); idx++) {
+                auto& ic = g_dock.icons[idx];
+                auto btn = ic.button.get();
+                if (!btn) {
+                    continue;
+                }
+                const auto app = GetButtonAppId(btn);
+                double ox = -99999.0;
+                if (auto p = Media::VisualTreeHelper::GetParent(btn)
+                                 .try_as<UIElement>()) {
+                    const auto off = btn.ActualOffset();
+                    ox = p.TransformToVisual(nullptr)
+                             .TransformPoint({off.x, off.y})
+                             .X;
+                }
+                const double bw = btn.ActualWidth();
+                const double bh = btn.ActualHeight();
+                const int bCh = Media::VisualTreeHelper::GetChildrenCount(btn);
+                const int inP =
+                    std::any_of(placed.begin(), placed.end(),
+                                [&](const Placed& pl) {
+                                    return pl.icon == &ic;
+                                })
+                        ? 1
+                        : 0;
+                const int rt =
+                    (ic.transform &&
+                     winrt::Windows::Foundation::IInspectable(
+                         btn.RenderTransform()) ==
+                         winrt::Windows::Foundation::IInspectable(ic.transform))
+                        ? 1
+                        : 0;
+                const int cl = (ic.clip && btn.Clip() == ic.clip) ? 1 : 0;
+                const double sx = ic.transform ? ic.transform.ScaleX() : 0.0;
+                const double lx =
+                    ic.transform ? ic.transform.TranslateX() : 0.0;
+                float bTbX = 0, bTbW = 0, iTbFX = 0, iTbFW = 0;
+                try {
+                    const auto r = btn.TransformToVisual(frame).TransformBounds(
+                        {0, 0, (float)bw, (float)bh});
+                    bTbX = r.X;
+                    bTbW = r.Width;
+                } catch (...) {
+                }
+                double iw = 0;
+                if (auto img = ic.image.get()) {
+                    iw = img.ActualWidth();
+                    try {
+                        const auto r3 =
+                            img.TransformToVisual(frame).TransformBounds(
+                                {0, 0, (float)iw, (float)img.ActualHeight()});
+                        iTbFX = r3.X;
+                        iTbFW = r3.Width;
+                    } catch (...) {
+                    }
+                }
+                float bFacS = 0, bFacT = 0;
+                try {
+                    bFacS = btn.Scale().x;
+                    bFacT = btn.Translation().x;
+                } catch (...) {
+                }
+                int bgV = -1;
+                if (auto bg = FindByName(btn, L"BackgroundElement")) {
+                    bgV = (int)bg.Visibility();
+                }
+                Wh_Log(L"[DIAG]  [%zu] app=%s ox=%.1f inP=%d tpl=%d bCh=%d "
+                       L"rt=%d cl=%d mag=%.2f sx=%.2f lx=%.1f "
+                       L"bTb=(%.1f,%.1f) iTbF=(%.1f,%.1f) bFac=(%.2f,%.1f) "
+                       L"bgV=%d",
+                       idx, app.c_str(), ox, inP, (int)ic.templateReady, bCh,
+                       rt, cl, ic.magnification, sx, lx, bTbX, bTbW, iTbFX,
+                       iTbFW, bFacS, bFacT, bgV);
+
+                const bool underMouse =
+                    inP && bw > 0 &&
+                    std::fabs(mouseX - (ox + bw / 2)) < bw * 0.65;
+                const bool mismatch =
+                    inP && (sx > 1.12 || std::fabs(lx) > 3.5) &&
+                    (!rt || (bw > 0 && std::fabs(bTbW - bw * sx) > 2.5) ||
+                     (iw > 0 && std::fabs(iTbFW - iw * sx) > 2.5));
+                if (underMouse || mismatch) {
+                    int locEq = -1, baseEq = -1;
+                    double ctCx = 0, ctCy = 0, ctSy = 0, ctTy = 0;
+                    try {
+                        if (ic.transform) {
+                            const auto tInsp =
+                                winrt::Windows::Foundation::IInspectable(
+                                    ic.transform);
+                            locEq =
+                                btn.ReadLocalValue(
+                                    UIElement::RenderTransformProperty()) ==
+                                        tInsp
+                                    ? 1
+                                    : 0;
+                            baseEq =
+                                btn.GetAnimationBaseValue(
+                                    UIElement::RenderTransformProperty()) ==
+                                        tInsp
+                                    ? 1
+                                    : 0;
+                            ctCx = ic.transform.CenterX();
+                            ctCy = ic.transform.CenterY();
+                            ctSy = ic.transform.ScaleY();
+                            ctTy = ic.transform.TranslateY();
+                        }
+                    } catch (...) {
+                    }
+                    Wh_Log(L"[DIAG]   DETAIL [%zu] app=%s underMouse=%d "
+                           L"mismatch=%d locEq=%d baseEq=%d "
+                           L"ct=(%.2f,%.2f c=%.1f,%.1f t=%.1f,%.1f) "
+                           L"clip=(%.1f,%.1f)",
+                           idx, app.c_str(), (int)underMouse, (int)mismatch,
+                           locEq, baseEq, sx, ctSy, ctCx, ctCy, lx, ctTy,
+                           ic.clipRect.X, ic.clipRect.Width);
+                    FrameworkElement anc = btn;
+                    for (int a = 0; a < 6 && anc; a++) {
+                        dumpNodeVisual(L"ANC", a, anc);
+                        if (anc == frame) {
+                            break;
+                        }
+                        anc = Media::VisualTreeHelper::GetParent(anc)
+                                  .try_as<FrameworkElement>();
+                    }
+                    int budget = 20;
+                    dumpSubtree(dumpSubtree, btn, 0, budget);
+                }
+            }
+        } catch (...) {
+        }
+    }
+
     return busy;
 }
 
