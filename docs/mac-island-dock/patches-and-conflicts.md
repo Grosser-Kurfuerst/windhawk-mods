@@ -2,7 +2,7 @@
 
 - **分支**：`my-custom`（跟踪 `origin/my-custom`，当前已 Rebase 至上游 `upstream/main` `b8049b6`，包含 `mac-island-dock` **v3.4.1** `1dac2e4`）
 - **目标环境**：Windows 11 26H2（多屏、不同 DPI）、Windhawk `1.7.3`、透明任务栏 + 顶部灵动岛模式
-- **统计基线**：截至提交 `edd1ae5`，共 **18 笔活跃提交**（13 笔源码补丁 + 5 笔 CI 工作流），核心源码改动仅在 `mods/mac-island-dock.wh.cpp` 一处，保持薄补丁层以便自动 Rebase。
+- **统计基线**：截至任务栏按钮复用横移修复，共 **19 笔活跃提交**（14 笔源码补丁 + 5 笔 CI 工作流，不计纯文档提交），核心源码改动仅在 `mods/mac-island-dock.wh.cpp` 一处，保持薄补丁层以便自动 Rebase。
 
 ---
 
@@ -15,7 +15,7 @@
 | `61a7408` | `Island::AnimationFrame` (`L150454-L150456`) | CPU/内存使用率数字动画遵循 `AnimationSeconds`，关闭动画时不再空转 0.8s 定时器，降低空闲能耗。 |
 | `0deb8a5` | `Island::WatchTrayAppWindows` (`L155812-L155819`)、`Island::ClickTrayIcon` (`L156908-L156936`) | 右键（`WM_RBUTTONDOWN` / `WM_RBUTTONUP`）托盘图标时同样挂载弹窗监听，并复用上游 v3.4.1 的 `TrayListPanel::CellOnScreen` 从展开托盘面板取锚点，修复微信右键“退出微信”自绘小窗跑到屏幕底部。 |
 
-### 2. Win11 26H2 稳定性与多屏任务栏渲染（4 笔）
+### 2. Win11 26H2 稳定性与多屏任务栏渲染（5 笔）
 
 | Commit | 改动函数 / 行号区间 | 解决的问题与核心逻辑 |
 | :--- | :--- | :--- |
@@ -23,6 +23,7 @@
 | `a6e5ea2` | `CSecondaryTray_InitModelAndHost_Hook` (`L9918-L9922`)、`TaskbarSubclassProc` (`L12597-L12609`) | 监听 `WM_POWERBROADCAST` 睡眠恢复并在副屏初始化后安排 500ms 延迟重绘，修复睡眠唤醒后副屏透明任务栏样式丢失退回原生样式。 |
 | `c525640` | `DockIcon::templateReady` (`L5620`)、`FindDockButtons` / `SetupDockIconTemplate` / `RescanDockIcons` (`L7351-L7455`)、`CheckDockItems` (`L9206-L9234`) | 改为浅层骨架遍历发现嵌套在 `TaskbarItemHost`/`ContentPresenter` 中的按钮（跳过系统托盘与背景），并在按钮模板实际展开后再执行 `Icon`/隐藏原生高亮（适配 v3.4.1 `FindAllUnder` 与 `g_dock.*`）/`WatchRunningState`。 |
 | `edd1ae5` | `DockIcon` (`L5605-L5611`)、`RescanDockIcons` (`L7433-L7443`)、`MakeDockIconMatrix`/`ApplyDockIconVisualTransform` (`L7675-L7738`)、`OnRenderingUnsafe` (`L7848-L7852`, `L8166-L8215`)、`RestoreDockIcon` (`L9185-L9191`) | 放弃通过 XAML `UIElement.RenderTransform` 间接驱动图标缩放/位移/弹跳（Win11 26H2 下部分 `Taskbar.TaskListButton` 子树不再经由 `HWWalk` 推送 `RenderTransform`，导致外层和内层 `IconPanel` 均会冻结），改为直接驱动外层按钮的 Composition `Visual.TransformMatrix`（Windows 原生 `DCompPropertyChangedListener` 自动同步命中测试与 `TransformToVisual`；不写 `UIElement.RenderTransform` 避免 XAML 回写覆盖，保留外层 `Clip` 避免 QQ 裁切，静止零侵入、离屏回收和卸载自动归零）。 |
+| `fix(taskbar): reset slide state for recycled buttons` | `DockIcon::ResetSlide` (`L5670`)、`OnRenderingUnsafe` (`L7837-L7865`, `L8119-L8137`) | 按钮离屏、不可见、零宽、脱离父节点或换用其他应用 ID 时，清除旧中心位置、横移量和速度，避免单个图标从原槽位滑入。暂时读不到 ID 时保留上次有效 ID，同一应用正常重排仍有动画。 |
 
 ### 3. 自动隐藏、多屏遮挡与消息闪烁（7 笔）
 
@@ -66,11 +67,12 @@
 ### 🔴 高冲突风险区
 
 1. **任务栏图标发现与渲染变换链**（`DockIcon` / `FindDockButtons` / `SetupDockIconTemplate` / `RescanDockIcons` / `ApplyDockIconVisualTransform` / `OnRenderingUnsafe` / `RestoreDockIcon` / `CheckDockItems`，`L5605-L5625`、`L7351-L7450`、`L7675-L7738`、`L7848-L8215`、`L9185-L9247`）
-   - **关联提交**：`c525640` → `edd1ae5`（基于上游 `g_dock.*` 与 `FindAllUnder`）。
+   - **关联提交**：`c525640` → `edd1ae5` → `fix(taskbar): reset slide state for recycled buttons`（基于上游 `g_dock.*` 与 `FindAllUnder`）。
    - **为什么易冲突**：上游高频迭代 Dock 动画、图标排版和 `TaskbarFrameRepeater` 扫描逻辑；另外 `OnRenderingUnsafe` 上下文变化频繁（如 v3.4.1 的 `item.iconBottom`/`item.reach`）。
    - **处置建议**：
      - 如果上游仍使用 XAML `UIElement.RenderTransform`（`TransformGroup` / `CompositeTransform`）且仍只用 `count != g_dock.itemCount` 判断重扫：以我们的 `c525640` + `edd1ae5` 语义为准保留（浅层遍历 `FindDockButtons` + `templateReady` + 直接驱动外层按钮 Composition `Visual.TransformMatrix` + 离屏/卸载归零 + 外层 `Clip` 补挂）；
      - 切勿恢复在外层设置 `UIElement.RenderTransform`（会重新触发 `HWWalk` 推送失效导致单图标冻结），也切勿将变换下沉到内层 `Grid#IconPanel`（已实测既会同样冻结又会导致 QQ 被外层裁剪硬切）；
+     - 保留按钮离开布局和直接换应用两条横移重置路径，避免每次唤出都清空整排状态。合并时注意 `UseBigIcon` 和 `UseBigOverlay` 共用渲染循环读取的应用 ID；
      - 合并 `OnRenderingUnsafe` 时留意保留上游对 `item.*` 或周边计算的新改动，并确保不再引入已移除的旧全局名或 `FindAllByName`。
 
 2. **自动隐藏与消息闪烁逻辑**（`AnyDockIconAsksAttention` / `SetTimer_Hook` / `ScheduleTaskbarHide` / `CheckTaskbarWay` / `CoversMonitor` / `TaskbarSubclassProc` / `TaskbandSubclassProc` / `CTaskListWnd_PermitAutoHide_Hook`，`L10854-L13361`）

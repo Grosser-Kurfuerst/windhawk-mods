@@ -5683,6 +5683,14 @@ struct DockIcon {
     double slide = 0;
     double slideVelocity = 0;
     double lastCenter = NAN;
+    std::wstring slideAppId;
+
+    void ResetSlide() {
+        lastCenter = NAN;
+        slide = 0;
+        slideVelocity = 0;
+    }
+
     // Bouncing: when it started (0 when not bouncing) and how many groups of
     // bounces it has (see BounceSequence).
     double bounceStart = 0;
@@ -5816,9 +5824,10 @@ struct DockState {
 // The taskbar handled now: the main one's, or another one's in a DockScope.
 [[clang::no_destroy]] DockState g_dock{.isMain = true};
 
-void UseBigIcon(DockIcon& icon, FrameworkElement const& button, int pixels);
+void UseBigIcon(DockIcon& icon, const std::wstring& appId, int pixels);
 void UseBigOverlay(DockIcon& icon,
                    FrameworkElement const& button,
+                   const std::wstring& appId,
                    double factor);
 void RestoreDockIcon(DockIcon& icon);
 // Room around the apps that still counts as theirs, and the shadow's (which
@@ -7851,11 +7860,13 @@ bool OnRenderingUnsafe(double now, double dt) {
     for (auto& icon : g_dock.icons) {
         auto button = icon.button.get();
         if (!button || button.ActualWidth() <= 0) {
+            icon.ResetSlide();
             continue;
         }
         auto parent =
             Media::VisualTreeHelper::GetParent(button).try_as<UIElement>();
         if (!parent) {
+            icon.ResetSlide();
             continue;
         }
         // The layout position, without the mod's own transforms.
@@ -7868,6 +7879,7 @@ bool OnRenderingUnsafe(double now, double dt) {
         // Snipping Tool one): not among the apps.
         if (origin.X + width < 0 || origin.X > clientWidth ||
             button.Visibility() != Visibility::Visible) {
+            icon.ResetSlide();
             if (icon.matActive) {
                 ApplyDockIconVisualTransform(icon, button, 1.0, 0.0, 0.0, 0.0,
                                              0.0);
@@ -8128,13 +8140,21 @@ bool OnRenderingUnsafe(double now, double dt) {
         if (item.buttonWidth > item.iconHeight * 3) {
             maxScale = std::min(maxScale, 1 + 12 / item.buttonWidth);
         }
-        // (As big as it's drawn: last frame's size, see BigAppIcon.)
         if (icon.app) {
-            UseBigIcon(icon, item.button,
+            // Windows can reuse a button between frames without parking it
+            // offscreen first. Its ID can be empty briefly during layout.
+            const auto appId = GetButtonAppId(item.button);
+            if (!appId.empty() &&
+                _wcsicmp(icon.slideAppId.c_str(), appId.c_str()) != 0) {
+                icon.ResetSlide();
+                icon.slideAppId = appId;
+            }
+            // (As big as it's drawn: last frame's size, see BigAppIcon.)
+            UseBigIcon(icon, appId,
                        (int)std::ceil(item.iconHeight * item.base *
                                       std::max(1.0, icon.magnification) *
                                       scale));
-            UseBigOverlay(icon, item.button,
+            UseBigOverlay(icon, item.button, appId,
                           item.base * std::max(1.0, icon.magnification) *
                               scale);
         }
@@ -8629,6 +8649,7 @@ Media::ImageSource CountBadgePicture(int count,
 // (16 pixels). The taskbar's back when the app has none.
 void UseBigOverlay(DockIcon& icon,
                    FrameworkElement const& button,
+                   const std::wstring& appId,
                    double factor) {
     // (Every frame: nothing to do while no app has one.)
     if (!icon.overlayBig) {
@@ -8639,7 +8660,6 @@ void UseBigOverlay(DockIcon& icon,
             return;
         }
     }
-    const std::wstring appId = GetButtonAppId(button);
     // (No ID for a moment, being laid out again: left as it is.)
     if (appId.empty()) {
         return;
@@ -9100,7 +9120,7 @@ Media::ImageSource BigAppIcon(const std::wstring& appId, int pixels) {
 // taskbar sets its picture again when the app's icon changes (or the button
 // is reused for another app): the new one is replaced in turn. Not when the
 // picture is bound to the taskbar's data (replacing it would drop that).
-void UseBigIcon(DockIcon& icon, FrameworkElement const& button, int pixels) {
+void UseBigIcon(DockIcon& icon, const std::wstring& appId, int pixels) {
     auto image = icon.image.get().try_as<Controls::Image>();
     if (!image) {
         return;
@@ -9108,7 +9128,6 @@ void UseBigIcon(DockIcon& icon, FrameworkElement const& button, int pixels) {
     // (The button reused for another app may keep the big picture of the one
     // before: the taskbar doesn't always set its own again. Measured at
     // sign-in: Discord's stayed on Windhawk's button.)
-    const std::wstring appId = GetButtonAppId(button);
     // Reused for another app (not a button without an ID for a moment): the
     // taskbar's own picture kept is the other app's, none to put back.
     // Unless the taskbar set it just before, over the other app's big one,
