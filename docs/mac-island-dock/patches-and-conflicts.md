@@ -116,6 +116,12 @@
 - **Windhawk 升级提醒**：
   - 当前云端编译版本锁定在 `.github/workflows/build-release.yml` 中的 `WINDHAWK_VERSION: '1.7.3'`；
   - 以后本机升级 Windhawk 时，更新脚本开头会发出黄色警告，届时同步修改 `WINDHAWK_VERSION` 即可（若升级到 Windhawk 2.0，需额外确认 `windhawk.exe` 是否仍为 32 位 / `windhawk-mod.exe` 架构与官方 `compilerUtils` 参数变化）。
+- **新增修复与提交推送规范**：
+  - **改前先对齐远端**：每周一 `sync-upstream.yml` 可能在远端自动 rebase 并 force-push `origin/my-custom`；动手前先执行 `git fetch origin my-custom`（本地无未推改动时用 `git reset --hard origin/my-custom` 对齐，避免直接 `git pull` 产生 merge 提交）；
+  - **严格限定分支**：只在 `my-custom` 分支提交与推送，绝不向 `main` 提交或推送，避免破坏 `origin/main` 的上游纯净镜像；
+  - **原子提交与清理**：一个独立修复对应一笔原子 commit（Conventional Commits），便于日后上游合入同款修复时精确 `drop`；临时 `[DIAG]` 诊断提交验证后必须移除；
+  - **不改源码头部元信息**：不要手动改动 `mods/mac-island-dock.wh.cpp` 顶部的 `@id` / `@name` / `@version`（由 `build-release.yml` 编译时自动改写为 `local@mac-island-dock-fork` 并拼接短 SHA）；
+  - **推送与构建触发**：常规新增提交直接 `git push origin my-custom`（仅在 rebase/改写历史时用 `--force-with-lease`）；改动涉及 `mods/mac-island-dock.wh.cpp` 或 `build-release.yml` 时自动触发双架构编译与 Release 更新（约 2~3 分钟），仅改 `docs/` 不触发编译。
 - **日常维护习惯**：
   - 每次手动新增、修改、drop 补丁或手动解完冲突后，同步更新本文件对应条目（每周一自动 rebase 导致的短 SHA/行号漂移无需逐次追改，按函数名与逻辑检索即可；公开仓库注意路径与用户名脱敏）；
   - 若某次上游同步发生冲突，建议先在本地执行 `git fetch upstream main && git log --oneline origin/main..upstream/main -- mods/mac-island-dock.wh.cpp` 和针对上述 5 个热点区域的 `git diff` 核对，再执行 `git rebase -i upstream/main`；
