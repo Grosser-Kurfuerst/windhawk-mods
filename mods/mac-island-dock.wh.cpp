@@ -5620,8 +5620,13 @@ struct DockIcon {
     winrt::weak_ref<FrameworkElement> button;
     // The icon image inside it, used to line the icon up with the dock.
     winrt::weak_ref<FrameworkElement> image;
-    Media::ScaleTransform scale{nullptr};
-    Media::TranslateTransform lift{nullptr};
+    // Last 2D affine matrix pushed directly to the button's Composition
+    // Visual.TransformMatrix (bypassing XAML RenderTransform/HWWalk, which can
+    // stop pushing updates on recycled Taskbar.TaskListButton subtrees).
+    float matScale = 1.0f;
+    float matTx = 0.0f;
+    float matTy = 0.0f;
+    bool matActive = false;
     // Eased towards the size the mouse position asks for, times the dock's
     // icon size over the taskbar's (dockIconSize; 1 on the transparent
     // taskbar).
@@ -7443,20 +7448,13 @@ void RescanDockIcons(const std::vector<FrameworkElement>& buttons) {
             continue;
         }
 
-        // The whole button grows and bounces. The icon image inside it isn't
-        // touched, because the taskbar animates it itself when it's pressed,
-        // and replacing its transform breaks that.
+        // The whole button grows and bounces via its Composition Visual's
+        // TransformMatrix (leaving UIElement.RenderTransform untouched so
+        // XAML never stomps over it, and leaving the inner icon image
+        // untouched so the taskbar's press animation keeps working).
         DockIcon icon;
         icon.button = winrt::make_weak(button);
-        Media::TransformGroup transforms;
-        transforms.Children().Append(icon.scale = Media::ScaleTransform());
-        transforms.Children().Append(icon.lift = Media::TranslateTransform());
         if (AnimatesIcons()) {
-            SetStyled(button, UIElement::RenderTransformProperty(), transforms);
-            // The scaling origin is set in pixels on the scale itself (see
-            // OnRendering), so the relative origin stays at the corner.
-            SetStyled(button, UIElement::RenderTransformOriginProperty(),
-                      winrt::box_value(winrt::Windows::Foundation::Point{0, 0}));
             // (Its room in the row, set each frame.)
             icon.clip = Media::RectangleGeometry();
             SetStyled(button, UIElement::ClipProperty(), icon.clip);
@@ -7692,6 +7690,71 @@ void OnRendering(winrt::Windows::Foundation::IInspectable const&,
     }
 }
 
+winrt::Windows::Foundation::Numerics::float4x4 MakeDockIconMatrix(float scale,
+                                                                  float tx,
+                                                                  float ty) {
+    winrt::Windows::Foundation::Numerics::float4x4 mat{};
+    mat.m11 = scale;
+    mat.m22 = scale;
+    mat.m33 = 1.0f;
+    mat.m44 = 1.0f;
+    mat.m41 = tx;
+    mat.m42 = ty;
+    return mat;
+}
+
+// Drives the button's Composition Visual.TransformMatrix directly. Windows
+// already attaches DCompPropertyChangedListener to the HandOffVisual, so DWM
+// rendering, hit-testing, and TransformToVisual stay in sync even when XAML's
+// HWWalk stops pushing UIElement.RenderTransform updates on a recycled button.
+void ApplyDockIconVisualTransform(DockIcon& icon,
+                                  FrameworkElement const& button,
+                                  double scale,
+                                  double centerX,
+                                  double centerY,
+                                  double translateX,
+                                  double translateY) {
+    const float s = (float)scale;
+    const float tx = (float)(translateX + centerX * (1.0 - scale));
+    const float ty = (float)(translateY + centerY * (1.0 - scale));
+    const bool identity = std::fabs(s - 1.0f) < 1e-4f &&
+                          std::fabs(tx) < 0.02f && std::fabs(ty) < 0.02f;
+    if (identity && !icon.matActive) {
+        return;
+    }
+    try {
+        auto vis = Hosting::ElementCompositionPreview::GetElementVisual(button);
+        if (identity) {
+            vis.StopAnimation(L"TransformMatrix");
+            vis.TransformMatrix(MakeDockIconMatrix(1.0f, 0.0f, 0.0f));
+            icon.matScale = 1.0f;
+            icon.matTx = 0.0f;
+            icon.matTy = 0.0f;
+            icon.matActive = false;
+            return;
+        }
+        bool needsWrite = !icon.matActive ||
+                          std::fabs(s - icon.matScale) > 1e-4f ||
+                          std::fabs(tx - icon.matTx) > 0.02f ||
+                          std::fabs(ty - icon.matTy) > 0.02f;
+        if (!needsWrite) {
+            const auto cur = vis.TransformMatrix();
+            needsWrite = std::fabs(cur.m11 - s) > 0.005f ||
+                         std::fabs(cur.m41 - tx) > 0.1f ||
+                         std::fabs(cur.m42 - ty) > 0.1f;
+        }
+        if (needsWrite) {
+            vis.StopAnimation(L"TransformMatrix");
+            vis.TransformMatrix(MakeDockIconMatrix(s, tx, ty));
+            icon.matScale = s;
+            icon.matTx = tx;
+            icon.matTy = ty;
+            icon.matActive = true;
+        }
+    } catch (...) {
+    }
+}
+
 // One taskbar's frame; whether it's still moving.
 bool OnRenderingUnsafe(double now, double dt) {
     auto frame = g_dock.frame.get();
@@ -7805,6 +7868,10 @@ bool OnRenderingUnsafe(double now, double dt) {
         // Snipping Tool one): not among the apps.
         if (origin.X + width < 0 || origin.X > clientWidth ||
             button.Visibility() != Visibility::Visible) {
+            if (icon.matActive) {
+                ApplyDockIconVisualTransform(icon, button, 1.0, 0.0, 0.0, 0.0,
+                                             0.0);
+            }
             continue;
         }
 
@@ -8119,10 +8186,7 @@ bool OnRenderingUnsafe(double now, double dt) {
         }
         const double appear = std::max(icon.appear, 0.0);
         const double drawnScale = icon.magnification * base * appear;
-        icon.scale.CenterX(item.buttonWidth / 2);
-        icon.scale.CenterY(originY);
-        icon.scale.ScaleX(drawnScale);
-        icon.scale.ScaleY(drawnScale);
+        const bool dragging = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         if (icon.overlayKeep) {
             const double keep =
                 icon.overlayCounted || drawnScale <= 0.01 ? 1 : 1 / drawnScale;
@@ -8138,7 +8202,7 @@ bool OnRenderingUnsafe(double now, double dt) {
         // after its scale changed: see g_dock.scaleChangedAt).
         if (!std::isnan(icon.lastCenter) &&
             std::fabs(item.restCenter - icon.lastCenter) > 0.5 &&
-            !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) &&
+            !dragging &&
             now - g_dock.scaleChangedAt > kDockScaleSettleSeconds) {
             icon.slide += icon.lastCenter - item.restCenter;
         }
@@ -8151,7 +8215,6 @@ bool OnRenderingUnsafe(double now, double dt) {
         const double center =
             item.restCenter + before + item.grow / 2 - rowGrow / 2 + icon.slide;
         before += item.grow;
-        icon.lift.X(center - item.center);
 
         // The bounce uses what's left above the (possibly magnified) icon.
         const double bounceRoom =
@@ -8160,7 +8223,16 @@ bool OnRenderingUnsafe(double now, double dt) {
             dock ? std::min(item.width * kDockBounce, bounceRoom)
                  : std::min({item.iconHeight * 0.6, 14.0, bounceRoom});
         const double bounce = BounceOffset(icon, now, bounceHeight);
-        icon.lift.Y(align + bounce);
+        if (!dragging) {
+            if (icon.clip && item.button.Clip() != icon.clip) {
+                SetStyled(item.button, UIElement::ClipProperty(), icon.clip);
+            }
+            ApplyDockIconVisualTransform(icon, item.button, drawnScale,
+                                         item.buttonWidth / 2, originY,
+                                         center - item.center, align + bounce);
+        } else if (icon.matActive) {
+            moving = true;
+        }
         if (icon.bounceStart) {
             moving = true;
         }
@@ -9137,6 +9209,9 @@ void RestoreDockIcon(DockIcon& icon) {
     // (Put back unless the button shows another app now; one without an ID
     // at the moment is taken as the same.)
     auto button = icon.button.get();
+    if (button && icon.matActive) {
+        ApplyDockIconVisualTransform(icon, button, 1.0, 0.0, 0.0, 0.0, 0.0);
+    }
     const std::wstring appId = button ? GetButtonAppId(button) : std::wstring();
     const auto sameApp = [&](const std::wstring& saved) {
         return appId.empty() || SameDockIconApp(saved, appId);
