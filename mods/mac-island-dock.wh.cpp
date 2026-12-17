@@ -5618,6 +5618,8 @@ void WatchFrameWidth(FrameworkElement const& frame) {
 struct DockIcon {
     // The button grows and bounces as a whole.
     winrt::weak_ref<FrameworkElement> button;
+    // Detached buttons can return with their event handlers still attached.
+    bool inFrame = true;
     // The icon image inside it, used to line the icon up with the dock.
     winrt::weak_ref<FrameworkElement> image;
     // Last 2D affine matrix pushed directly to the button's Composition
@@ -7444,6 +7446,26 @@ void RescanDockIcons(const std::vector<FrameworkElement>& buttons) {
     std::erase_if(g_dock.icons, [](const DockIcon& icon) {
         return !icon.button.get();
     });
+    // A live button can leave this frame during a desktop or monitor change.
+    // Keep its watches, but stop drawing it. Don't restore over a different
+    // taskbar's new clip and transform.
+    for (auto& icon : g_dock.icons) {
+        auto button = icon.button.get();
+        if (!icon.inFrame ||
+            std::find(buttons.begin(), buttons.end(), button) != buttons.end()) {
+            continue;
+        }
+        icon.inFrame = false;
+        icon.magnification = 1;
+        icon.ResetSlide();
+        if (button && icon.clip) {
+            Safely(L"Releasing a detached taskbar button", [&] {
+                if (button.Clip() == icon.clip) {
+                    RestoreDockIcon(icon);
+                }
+            });
+        }
+    }
     // A button that comes once the dock is set up is an app opening: it
     // grows in (not the ones there from the start).
     const bool opening =
@@ -7451,6 +7473,7 @@ void RescanDockIcons(const std::vector<FrameworkElement>& buttons) {
     bool added = false;
     for (const auto& button : buttons) {
         if (DockIcon* existing = FindDockIcon(button)) {
+            existing->inFrame = true;
             if (!existing->templateReady) {
                 SetupDockIconTemplate(*existing, button);
             }
@@ -7799,7 +7822,12 @@ bool OnRenderingUnsafe(double now, double dt) {
     }
     POINT pt;
     double mouseX = 0, mouseY = -1;
-    if (GetCursorPos(&pt) && ScreenToClient(g_dock.wnd, &pt)) {
+    const HMONITOR monitor = TaskbarMonitor(g_dock.wnd);
+    const bool cursorHere =
+        monitor && GetCursorPos(&pt) &&
+        MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) == monitor &&
+        ScreenToClient(g_dock.wnd, &pt);
+    if (cursorHere) {
         mouseX = pt.x / scale;
         mouseY = pt.y / scale;
     }
@@ -7859,7 +7887,8 @@ bool OnRenderingUnsafe(double now, double dt) {
     double right = std::numeric_limits<double>::lowest();
     for (auto& icon : g_dock.icons) {
         auto button = icon.button.get();
-        if (!button || button.ActualWidth() <= 0) {
+        if (!icon.inFrame || !button || !xamlRoot ||
+            button.XamlRoot() != xamlRoot || button.ActualWidth() <= 0) {
             icon.ResetSlide();
             continue;
         }
@@ -8032,7 +8061,7 @@ bool OnRenderingUnsafe(double now, double dt) {
         g_dock.scaleMoved = g_dock.scaleMoved || moved;
     }
     bool ownScale = true;
-    if (const HMONITOR monitor = TaskbarMonitor(g_dock.wnd)) {
+    if (monitor) {
         UINT dpiX = 0;
         UINT dpiY = 0;
         MONITORINFO info{sizeof(info)};
@@ -8066,7 +8095,7 @@ bool OnRenderingUnsafe(double now, double dt) {
     // The mouse on the dock: on its shelf, as big as it grew last frame (its
     // magnified icons included); on the transparent taskbar, over its apps.
     bool hovering = false;
-    if (!placed.empty() && mouseY <= clientHeight + 2) {
+    if (cursorHere && !placed.empty() && mouseY <= clientHeight + 2) {
         if (dock) {
             const double shelfLeft =
                 std::min(restLeft, (double)g_dock.shelfNow.X);
@@ -9268,19 +9297,23 @@ void CheckDockItems() {
     const int count =
         repeater ? Media::VisualTreeHelper::GetChildrenCount(repeater)
                  : (int)buttons.size();
+    const size_t active = std::count_if(
+        g_dock.icons.begin(), g_dock.icons.end(),
+        [](const DockIcon& icon) { return icon.inFrame; });
     const bool changed =
-        count != g_dock.itemCount ||
+        count != g_dock.itemCount || buttons.size() != active ||
         std::any_of(g_dock.icons.begin(), g_dock.icons.end(),
                     [](const DockIcon& icon) {
                         auto button = icon.button.get();
                         return !button ||
-                               (!icon.templateReady &&
+                               (icon.inFrame && !icon.templateReady &&
                                 Media::VisualTreeHelper::GetChildrenCount(
                                     button) > 0);
                     }) ||
         std::any_of(buttons.begin(), buttons.end(),
                     [](const FrameworkElement& button) {
-                        return !FindDockIcon(button);
+                        const auto* icon = FindDockIcon(button);
+                        return !icon || !icon->inFrame;
                     });
     if (changed) {
         g_dock.itemCount = count;
@@ -9493,7 +9526,9 @@ void ResetDockOfTaskbar() {
     g_dock.wheelHandler = nullptr;
     g_dock.pointerTarget = nullptr;
     for (auto& icon : g_dock.icons) {
-        Safely(L"Restoring a taskbar icon", [&] { RestoreDockIcon(icon); });
+        if (icon.inFrame) {
+            Safely(L"Restoring a taskbar icon", [&] { RestoreDockIcon(icon); });
+        }
     }
     g_dock.icons.clear();
     if (g_dockHovered == g_dock.wnd) {
