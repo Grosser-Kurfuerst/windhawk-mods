@@ -5995,8 +5995,10 @@ bool IsTaskbarHidden(HWND hTaskbarWnd, const RECT& monitorRect);
 HBITMAP LoadAppIconBitmap(HWND hWnd, std::wstring appId, int size);
 HBITMAP PinnedShortcutIconBitmap(const std::wstring& appId, int size);
 HBITMAP AppWindowIconBitmap(const std::wstring& appId, HWND window, int size);
+HBITMAP IconBitmap(HICON icon);
 bool BitmapIsBlank(HBITMAP bitmap);
 HWND FindTaskbarAppWindow(const std::wstring& appId);
+std::wstring TaskbarAppIdOfWindow(HWND hWnd);
 
 // An app's icon kept by the island or a panel (see LoadAppIcon). One explorer
 // didn't give (none, or the island's own try: a blank square for some
@@ -8954,27 +8956,52 @@ DWORD WINAPI BigIconThreadProc(LPVOID) {
 // process) isn't used from the big icon thread (measured: Explorer hung as
 // TeamViewer opened). `look` false: they're read without one.
 void FindBigIconWindows(bool look) {
-    std::vector<std::wstring> appIds;
+    std::vector<BigIconJob> pending;
     AcquireSRWLockExclusive(&g_bigIconJobsLock);
     for (const auto& job : g_bigIconJobs) {
         if (job.state == -1) {
-            appIds.push_back(job.appId);
+            pending.push_back(job);
         }
     }
     ReleaseSRWLockExclusive(&g_bigIconJobsLock);
-    if (appIds.empty()) {
+    if (pending.empty()) {
         return;
     }
-    std::vector<HWND> windows;
-    for (const auto& appId : appIds) {
-        windows.push_back(look ? FindTaskbarAppWindow(appId) : nullptr);
+    for (auto& job : pending) {
+        if (!look) {
+            break;
+        }
+        // Per-window buttons can carry a handle instead of an AppUserModelID.
+        // Resolve it here, outside the render loop and the jobs lock. Keep
+        // the original key so the requesting button can collect the result.
+        constexpr std::wstring_view prefix = L"Window: 0x";
+        if (!job.appId.starts_with(prefix)) {
+            job.window = FindTaskbarAppWindow(job.appId);
+            continue;
+        }
+        const auto digits = std::wstring_view(job.appId).substr(prefix.size());
+        if (digits.empty() || digits.size() > 2 * sizeof(HWND) ||
+            !AllHex(digits)) {
+            continue;
+        }
+        const auto window =
+            (HWND)(ULONG_PTR)_wcstoui64(digits.data(), nullptr, 16);
+        if (IsWindow(window)) {
+            job.window = window;
+            auto resolved = TaskbarAppIdOfWindow(window);
+            if (!resolved.empty()) {
+                job.appId = std::move(resolved);
+            }
+        }
     }
     AcquireSRWLockExclusive(&g_bigIconJobsLock);
     for (auto& job : g_bigIconJobs) {
-        for (size_t i = 0; job.state == -1 && i < appIds.size(); i++) {
-            if (appIds[i] == job.appId) {
-                job.window = windows[i];
+        for (auto& found : pending) {
+            if (job.state == -1 && job.key == found.key) {
+                job.window = found.window;
+                job.appId = std::move(found.appId);
                 job.state = 0;
+                break;
             }
         }
     }
@@ -9151,40 +9178,12 @@ Media::ImageSource BigAppIcon(const std::wstring& appId, int pixels) {
 // picture is bound to the taskbar's data (replacing it would drop that).
 void UseBigIcon(DockIcon& icon, const std::wstring& appId, int pixels) {
     auto image = icon.image.get().try_as<Controls::Image>();
-    if (!image) {
+    if (!image || appId.empty()) {
         return;
-    }
-    // (The button reused for another app may keep the big picture of the one
-    // before: the taskbar doesn't always set its own again. Measured at
-    // sign-in: Discord's stayed on Windhawk's button.)
-    // Reused for another app (not a button without an ID for a moment): the
-    // taskbar's own picture kept is the other app's, none to put back.
-    // Unless the taskbar set it just before, over the other app's big one,
-    // the ID changing a moment after the picture (measured: the Terminal's
-    // big icon left on TeamViewer's button, taken when the Terminal
-    // closed): this app's then, shown again.
-    if (!appId.empty() && !icon.bigAppId.empty() && appId != icon.bigAppId) {
-        if (icon.ownSource && icon.ownFreshAt &&
-            NowSeconds() - icon.ownFreshAt < 2) {
-            if (icon.bigSource && image.Source() == icon.bigSource) {
-                image.Source(icon.ownSource);
-            }
-            icon.ownAppId = appId;
-            icon.bigSource = nullptr;
-            icon.bigPixels = 0;
-            icon.bigAppId.clear();
-        } else {
-            icon.ownSource = nullptr;
-            icon.ownAppId.clear();
-            icon.ownEmpty = false;
-        }
-        icon.ownFreshAt = 0;
     }
     const auto source = image.Source();
     const bool shownBig = icon.bigSource && source == icon.bigSource;
-    const bool sameApp = appId == icon.bigAppId;
-    // (Also with no picture from the taskbar: measured for a window whose
-    // app sets its ID on its process, its button left empty.)
+    const bool sameApp = SameDockIconApp(icon.bigAppId, appId);
     if (shownBig && sameApp && icon.bigPixels == BigIconPixels(pixels)) {
         return;
     }
@@ -9192,27 +9191,75 @@ void UseBigIcon(DockIcon& icon, const std::wstring& appId, int pixels) {
             .try_as<Data::BindingExpression>()) {
         return;
     }
-    auto big = appId.empty() ? nullptr : BigAppIcon(appId, pixels);
-    if (!big) {
-        // The button reused for this app still showing the big picture of
-        // the one before, and this one has none (read, nothing found): not
-        // left on it (the Riot Client's button showed FileZilla's, closed
-        // before it opened).
-        const std::wstring key =
-            std::to_wstring(BigIconPixels(pixels)) + L"|" + appId;
-        const bool none =
-            !appId.empty() && g_bigIcons &&
-            std::any_of(g_bigIcons->begin(), g_bigIcons->end(),
-                        [&](const auto& entry) {
-                            return entry.first == key && !entry.second;
-                        });
-        if (shownBig && !sameApp && none) {
-            image.Source(nullptr);
-            icon.bigSource = nullptr;
-            icon.bigPixels = 0;
-            icon.bigAppId.clear();
+
+    // The taskbar sometimes sets the next app's picture just before its ID
+    // changes (measured with Terminal and TeamViewer). Otherwise discard
+    // the recycled button's native picture along with its old identity.
+    bool native = source && !shownBig;
+    if (!icon.ownAppId.empty() && !SameDockIconApp(icon.ownAppId, appId)) {
+        if (icon.ownSource && icon.ownFreshAt &&
+            NowSeconds() - icon.ownFreshAt < 2) {
+            icon.ownAppId = appId;
+        } else {
+            native = native && source != icon.ownSource;
+            icon.ownSource = nullptr;
+            icon.ownAppId.clear();
+            icon.ownEmpty = false;
         }
-        return;
+        icon.ownFreshAt = 0;
+    }
+    // Keep it even if the big icon is still pending. A temporary empty
+    // Source during layout mustn't erase the last usable native picture.
+    if (native && source != icon.ownSource) {
+        icon.ownFreshAt = sameApp && icon.bigPixels > 0 ? NowSeconds() : 0;
+        icon.ownSource = source;
+        icon.ownAppId = appId;
+        icon.ownEmpty = false;
+    }
+    auto big = BigAppIcon(appId, pixels);
+    int size = BigIconPixels(pixels);
+    if (!big) {
+        // Keep a native picture or another size of this app's icon while
+        // the requested size is loading or waiting for its next retry.
+        if (native || (shownBig && sameApp)) {
+            return;
+        }
+        if (icon.ownSource && SameDockIconApp(icon.ownAppId, appId)) {
+            image.Source(icon.ownSource);
+            return;
+        }
+        if (sameApp && icon.bigSource) {
+            image.Source(icon.bigSource);
+            return;
+        }
+        const std::wstring suffix = L"|" + appId;
+        const std::wstring key = std::to_wstring(size) + suffix;
+        bool missed = false;
+        for (const auto& [cachedKey, picture] : *g_bigIcons) {
+            if (picture && cachedKey.ends_with(suffix)) {
+                big = picture;
+                break;
+            }
+            if (cachedKey == key) {
+                missed = true;
+            }
+        }
+        if (!big && !source && !missed) {
+            return;
+        }
+        // No picture for this app. Don't leave another app's icon or
+        // clear the slot. A temporary picture mustn't suppress retries.
+        if (!big) {
+            const HICON generic = LoadIconW(nullptr, IDI_APPLICATION);
+            if (HBITMAP bitmap = IconBitmap(generic)) {
+                big = PictureFromBitmap(bitmap);
+                DeleteObject(bitmap);
+            }
+            if (!big) {
+                return;
+            }
+        }
+        size = 0;
     }
     // (At the size it has: a bigger picture mustn't make it bigger. Without
     // a picture it has none: another app's icon's, all of one size.)
@@ -9238,16 +9285,12 @@ void UseBigIcon(DockIcon& icon, const std::wstring& appId, int pixels) {
         SetStyled(image, FrameworkElement::HeightProperty(),
                   winrt::box_value(height));
     }
-    // (Another size of it: the taskbar's own is still the one kept. Set
-    // again over this app's big one: maybe the next app's, see above.)
-    if (!shownBig) {
-        icon.ownFreshAt = icon.bigSource && sameApp ? NowSeconds() : 0;
-        icon.ownSource = source;
+    if (!icon.ownSource) {
         icon.ownAppId = appId;
-        icon.ownEmpty = !source;
+        icon.ownEmpty = true;
     }
     icon.bigSource = big;
-    icon.bigPixels = BigIconPixels(pixels);
+    icon.bigPixels = size;
     icon.bigAppId = appId;
     image.Source(big);
 }
@@ -9266,7 +9309,9 @@ void RestoreDockIcon(DockIcon& icon) {
     };
     if (auto image = icon.image.get().try_as<Controls::Image>();
         image && (icon.ownSource || icon.ownEmpty) && icon.bigSource &&
-        image.Source() == icon.bigSource && sameApp(icon.ownAppId)) {
+        image.Source() == icon.bigSource && sameApp(icon.ownAppId) &&
+        !image.ReadLocalValue(Controls::Image::SourceProperty())
+             .try_as<Data::BindingExpression>()) {
         image.Source(icon.ownSource);
     }
     icon.ownSource = nullptr;
