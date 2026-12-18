@@ -2,7 +2,7 @@
 
 - **分支**：`my-custom`（跟踪 `origin/my-custom`，当前已 Rebase 至上游 `7a8bab6`，包含 `mac-island-dock` **v3.5.0** `50c6b8a`）
 - **目标环境**：Windows 11 26H2（多屏、不同 DPI）、Windhawk `1.7.3`、透明任务栏 + 顶部灵动岛模式
-- **统计基线**：截至任务栏图标空白修复，共 **21 笔活跃提交**（16 笔源码补丁 + 5 笔 CI 工作流，不计纯文档提交），核心源码改动仅在 `mods/mac-island-dock.wh.cpp` 一处，保持薄补丁层以便自动 Rebase。
+- **统计基线**：截至改用 Windows 原生任务栏主图标，共 **21 笔活跃补丁**（16 笔源码补丁 + 5 笔 CI 工作流，不计纯文档提交和已退役补丁），核心源码改动仅在 `mods/mac-island-dock.wh.cpp` 一处，保持薄补丁层以便自动 Rebase。
 
 ---
 
@@ -24,8 +24,8 @@
 | `c525640` | `DockIcon::templateReady` (`L5620`)、`FindDockButtons` / `SetupDockIconTemplate` / `RescanDockIcons` (`L7351-L7455`)、`CheckDockItems` (`L9206-L9234`) | 改为浅层骨架遍历发现嵌套在 `TaskbarItemHost`/`ContentPresenter` 中的按钮（跳过系统托盘与背景），并在按钮模板实际展开后再执行 `Icon`/隐藏原生高亮（适配 v3.4.1 `FindAllUnder` 与 `g_dock.*`）/`WatchRunningState`。 |
 | `edd1ae5` | `DockIcon` (`L5605-L5611`)、`RescanDockIcons` (`L7433-L7443`)、`MakeDockIconMatrix`/`ApplyDockIconVisualTransform` (`L7675-L7738`)、`OnRenderingUnsafe` (`L7848-L7852`, `L8166-L8215`)、`RestoreDockIcon` (`L9185-L9191`) | 放弃通过 XAML `UIElement.RenderTransform` 间接驱动图标缩放/位移/弹跳（Win11 26H2 下部分 `Taskbar.TaskListButton` 子树不再经由 `HWWalk` 推送 `RenderTransform`，导致外层和内层 `IconPanel` 均会冻结），改为直接驱动外层按钮的 Composition `Visual.TransformMatrix`（Windows 原生 `DCompPropertyChangedListener` 自动同步命中测试与 `TransformToVisual`；不写 `UIElement.RenderTransform` 避免 XAML 回写覆盖，保留外层 `Clip` 避免 QQ 裁切，静止零侵入、离屏回收和卸载自动归零）。 |
 | `fix(taskbar): reset slide state for recycled buttons` | `DockIcon::ResetSlide` (`L5670`)、`OnRenderingUnsafe` (`L7837-L7865`, `L8119-L8137`) | 按钮离屏、不可见、零宽、脱离父节点或换用其他应用 ID 时，清除旧中心位置、横移量和速度，避免单个图标从原槽位滑入。暂时读不到 ID 时保留上次有效 ID，同一应用正常重排仍有动画。 |
-| `79d5f4f` | `OnRenderingUnsafe` (`L7828`)、`CheckDockItems` (`L9333`)、`RescanDockIcons` (`L7447`) | 只放大鼠标所在屏幕的图标，其他屏幕平滑缩回。按当前任务栏的按钮集合标记归属，跳过已移出或转到其他 XAML 根节点的按钮。保留存活按钮的事件监听，切回虚拟桌面时复用。 |
-| `fix(taskbar): preserve app icons across button reuse and lookup failures` | `FindBigIconWindows` (`L8958`)、`UseBigIcon` (`L9179`)、`RestoreDockIcon` (`L9299`) | 修复按钮仍可点击、缩放但图标空白的问题。普通应用保留原生图，逐窗口按钮在渲染帧外解析 `Window: 0x…`（参考 [上游 #8797](https://github.com/ramensoftware/windhawk-mods/issues/8797)）。高清图暂缺时优先使用同应用图片，按钮已换应用或查找失败且无可用图时暂用 Windows 通用图标，继续异步重试。 |
+| `79d5f4f` | `OnRenderingUnsafe` (`L7826`)、`CheckDockItems` (`L9270`)、`RescanDockIcons` (`L7445`) | 只放大鼠标所在屏幕的图标，其他屏幕平滑缩回。按当前任务栏的按钮集合标记归属，跳过已移出或转到其他 XAML 根节点的按钮。保留存活按钮的事件监听，切回虚拟桌面时复用。 |
+| `fix(taskbar): keep native app icons during animation and unload` | `OnRenderingUnsafe` (`L8181`)、`RestoreDockIcon` (`L9253`) | 主图标由 Windows 管理。渲染时不调用 `UseBigIcon`，按钮离开任务栏和卸载时不回写主图标。保留按钮缩放、弹跳、横移、跨屏隔离与独立角标处理。原生图片放大后可能略显模糊。 |
 
 ### 3. 自动隐藏、多屏遮挡与消息闪烁（7 笔）
 
@@ -50,7 +50,7 @@
 
 ## 二、已合入上游 / 已退役补丁归档
 
-以下补丁在同步上游 **v3.4.1**（`1dac2e4`, PR #8218）时确认已被上游原生覆盖或合并进后续提交，已从活跃分支 Drop，留档备查：
+本节记录已被上游覆盖或由后续补丁替代的改动。前五项在同步上游 **v3.4.1**（`1dac2e4`, PR #8218）时移除。
 
 | 原 Commit | 原功能说明 | 退役原因与备忘 |
 | :--- | :--- | :--- |
@@ -59,6 +59,7 @@
 | `4b83638` | `TrayListPanel::IconScreenRect` 发布展开托盘单元格坐标 | 上游 v3.4.1（**#8103**）已原生实现 `TrayListPanel::CellOnScreen` 并在 `PublishTrayPlaces`/`ClickTrayIcon` 发布；`0deb8a5` 已切换复用 `CellOnScreen`。 |
 | `156593c` | `OnTrayAppWindow` 过滤 `WS_MINIMIZEBOX \| WS_MAXIMIZEBOX \| WS_THICKFRAME` 主窗口 | 上游 v3.4.1（**#8103**）已过滤 `WS_MINIMIZEBOX \| WS_MAXIMIZEBOX`，覆盖 QQ 等常规主窗口且不误伤可调大小托盘浮窗；若日后遇到无最小化/最大化按钮却被误吸的可缩放小窗，可再在上游掩码补 1 行 `WS_THICKFRAME`。 |
 | `c27da42` | `RenderTransform`/`Clip` 被覆盖重挂与同数按钮替换（早期版本） | 演进中间态已退役；全部能力已完整保留在 `c525640`（嵌套发现与替换检测）与 `9c74ebb`（`CompositeTransform` + `Clip` 恢复 + 脱钩自愈）。 |
+| `6d693de` | 高清图标查找、原生图回退与通用占位图（参考 [上游 #8797](https://github.com/ramensoftware/windhawk-mods/issues/8797)） | ALAS 和 MuMu 模拟器窗口持续显示通用图标，禁用 Mod 后变空白，重启资源管理器后原生图标恢复。后续提交撤销该补丁的源码改动，保留 Git 历史。 |
 
 ---
 
@@ -69,14 +70,15 @@
 ### 🔴 高冲突风险区
 
 1. **任务栏图标发现与渲染变换链**（`DockIcon` / `FindDockButtons` / `SetupDockIconTemplate` / `RescanDockIcons` / `ApplyDockIconVisualTransform` / `OnRenderingUnsafe` / `RestoreDockIcon` / `CheckDockItems`，`L5605-L5625`、`L7351-L7450`、`L7675-L7738`、`L7848-L8215`、`L9185-L9247`）
-   - **关联提交**：`c525640` → `edd1ae5` → `fix(taskbar): reset slide state for recycled buttons`（基于上游 `g_dock.*` 与 `FindAllUnder`）。
+   - **关联提交**：`c525640` → `edd1ae5` → `603e374` → `79d5f4f` → `fix(taskbar): keep native app icons during animation and unload`（基于上游 `g_dock.*` 与 `FindAllUnder`）。
    - **为什么易冲突**：上游高频迭代 Dock 动画、图标排版和 `TaskbarFrameRepeater` 扫描逻辑；另外 `OnRenderingUnsafe` 上下文变化频繁（如 v3.4.1 的 `item.iconBottom`/`item.reach`）。
    - **处置建议**：
      - 如果上游仍使用 XAML `UIElement.RenderTransform`（`TransformGroup` / `CompositeTransform`）且仍只用 `count != g_dock.itemCount` 判断重扫：以我们的 `c525640` + `edd1ae5` 语义为准保留（浅层遍历 `FindDockButtons` + `templateReady` + 直接驱动外层按钮 Composition `Visual.TransformMatrix` + 离屏/卸载归零 + 外层 `Clip` 补挂）；
      - 切勿恢复在外层设置 `UIElement.RenderTransform`（会重新触发 `HWWalk` 推送失效导致单图标冻结），也切勿将变换下沉到内层 `Grid#IconPanel`（已实测既会同样冻结又会导致 QQ 被外层裁剪硬切）；
      - 保留屏幕坐标下的显示器判断和每块任务栏各自的按钮归属检查。上下排列时，隐藏窗口可能跨入邻屏，应使用 `TaskbarMonitor`。换屏后检查原屏图标能否正常缩回，以及同数量按钮替换后是否仍独立响应；
-     - 保留按钮离开布局和直接换应用两条横移重置路径，避免每次唤出都清空整排状态。合并时注意 `UseBigIcon` 和 `UseBigOverlay` 共用渲染循环读取的应用 ID；
-     - 合并 `FindBigIconWindows` 和 `UseBigIcon` 时保留原始请求键，避免在渲染帧或持锁期间解析窗口。不向绑定的图片写值，不把临时图记作目标尺寸的成功结果。验证“始终合并”和逐窗口按钮，反复开关应用、最小化还原及跨 DPI 换屏后检查有无空白、串图，重试成功后应恢复应用图标；
+     - 保留按钮离开布局和直接换应用两条横移重置路径。渲染循环读取的应用 ID 仍用于横移重置和 `UseBigOverlay`；
+     - 保留上游高清取图函数以减少同步冲突，但不要恢复 `UseBigIcon` 调用或在 `RestoreDockIcon` 中改写主图的 `Image.Source`。重放历史若遇到冲突，注意 `6d693de` 的修复已退役；
+     - 在“始终合并”下打开 ALAS 和 MuMu 模拟器窗口，检查悬停、跨屏、切换虚拟桌面、最小化还原及禁用 Mod 后的原生图标，确认没有空白、串图或通用图标，且角标和动画正常；
      - 合并 `OnRenderingUnsafe` 时留意保留上游对 `item.*` 或周边计算的新改动，并确保不再引入已移除的旧全局名或 `FindAllByName`。
 
 2. **自动隐藏与消息闪烁逻辑**（`AnyDockIconAsksAttention` / `SetTimer_Hook` / `ScheduleTaskbarHide` / `CheckTaskbarWay` / `CoversMonitor` / `TaskbarSubclassProc` / `TaskbandSubclassProc` / `CTaskListWnd_PermitAutoHide_Hook`，`L10854-L13361`）
