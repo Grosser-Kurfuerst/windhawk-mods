@@ -5622,6 +5622,9 @@ struct DockIcon {
     bool inFrame = true;
     // The icon image inside it, used to line the icon up with the dock.
     winrt::weak_ref<FrameworkElement> image;
+    // Reset once per trip to the pool and check once after reuse.
+    bool inRecyclePool = false;
+    double checkTranslationAt = 0;
     // Last 2D affine matrix pushed directly to the button's Composition
     // Visual.TransformMatrix (bypassing XAML RenderTransform/HWWalk, which can
     // stop pushing updates on recycled Taskbar.TaskListButton subtrees).
@@ -6695,6 +6698,11 @@ std::wstring GetButtonAppId(FrameworkElement const& button) {
     return WithoutGroupingSuffix(std::move(id));
 }
 
+bool SameDockIconApp(const std::wstring& saved, const std::wstring& current) {
+    return !saved.empty() && !current.empty() &&
+           _wcsicmp(saved.c_str(), current.c_str()) == 0;
+}
+
 // Shows the whole dock for a moment, for a notification. The taskbar only
 // shows itself for the mouse at the edge, so the mod slides it in itself, and
 // back out after a while unless the mouse is on it. If the taskbar shows
@@ -7075,6 +7083,72 @@ void FindIconExtras(FrameworkElement const& button,
     }
 }
 
+// On 26H2 a recycled Image#Icon can keep the exit animation's downward
+// translation even when XAML reports zero. Hand off that animation while
+// the button is in the repeater's pool, before any new entrance starts.
+void ResetRecycledIconTranslation(const DockIcon& icon,
+                                  FrameworkElement const& button) {
+    namespace Comp = winrt::Windows::UI::Composition;
+    const bool parked = icon.inRecyclePool;
+    if (!parked) {
+        auto frame = g_dock.frame.get();
+        if (!icon.inFrame || !icon.open || !button || !frame ||
+            !frame.XamlRoot() || button.XamlRoot() != frame.XamlRoot() ||
+            button.ActualWidth() <= 0 || button.ActualOffset().x < 0 ||
+            button.Visibility() != Visibility::Visible ||
+            !SameDockIconApp(icon.slideAppId, GetButtonAppId(button))) {
+            return;
+        }
+    }
+    auto image = FindByName(button, L"Icon").try_as<Controls::Image>();
+    if (!image) {
+        return;
+    }
+    auto visual = Hosting::ElementCompositionPreview::GetElementVisual(image);
+    auto props = visual.Properties();
+    auto translation = image.Translation();
+    winrt::Windows::Foundation::Numerics::float3 offset{};
+    const bool hasOffset = props.TryGetVector3(L"Translation", offset) ==
+                           Comp::CompositionGetValueStatus::Succeeded;
+
+    // UIElement.Translation and the hand-off visual's property set are
+    // separate channels. On a live button only remove a settled exit value.
+    constexpr float kExitY = 50.0f;
+    const bool resetXaml = parked || std::fabs(translation.y - kExitY) < 0.1f;
+    const bool resetVisual =
+        hasOffset && (parked || std::fabs(offset.y - kExitY) < 0.1f);
+    if (!parked && (resetXaml || resetVisual)) {
+        auto info = visual.Compositor().CreateAnimationPropertyInfo();
+        info.AccessMode(Comp::AnimationPropertyAccessMode::ReadOnly);
+        image.as<Comp::IAnimationObject>().PopulatePropertyInfo(
+            L"Translation", info);
+        auto target = info.GetResolvedCompositionObject();
+        if (!target || target.TryGetAnimationController(
+                           info.GetResolvedCompositionObjectProperty()) ||
+            (hasOffset && props.TryGetAnimationController(L"Translation"))) {
+            return;
+        }
+    }
+    if (resetXaml) {
+        translation.y = 0;
+        image.Translation(translation);
+        if (parked) {
+            // A static zero-to-zero assignment needn't reach the compositor.
+            auto reset = visual.Compositor().CreateVector3KeyFrameAnimation();
+            reset.Target(L"Translation");
+            reset.InsertKeyFrame(0, translation);
+            reset.InsertKeyFrame(1, translation);
+            reset.Duration(std::chrono::milliseconds(1));
+            image.StartAnimation(reset);
+        }
+    }
+    if (resetVisual) {
+        props.StopAnimation(L"Translation");
+        offset.y = 0;
+        props.InsertVector3(L"Translation", offset);
+    }
+}
+
 // Measures each dock's icons' extras (see DockIcon::extrasTop), every second
 // (they come and go): the dock is cut around them (see OnRenderingUnsafe).
 // Every dock's (its badges are only followed on the main one) and also hidden
@@ -7085,6 +7159,13 @@ void MeasureDockExtras() {
         bool changed = false;
         for (auto& icon : g_dock.icons) {
             auto button = icon.button.get();
+            if (icon.checkTranslationAt &&
+                NowSeconds() >= icon.checkTranslationAt) {
+                icon.checkTranslationAt = 0;
+                Safely(L"Checking a reused taskbar icon", [&] {
+                    ResetRecycledIconTranslation(icon, button);
+                });
+            }
             auto image = icon.image.get();
             if (!button || !image || image.ActualHeight() <= 0) {
                 continue;
@@ -7456,6 +7537,7 @@ void RescanDockIcons(const std::vector<FrameworkElement>& buttons) {
             continue;
         }
         icon.inFrame = false;
+        icon.checkTranslationAt = 0;
         icon.magnification = 1;
         icon.ResetSlide();
         if (button && icon.clip) {
@@ -7888,7 +7970,21 @@ bool OnRenderingUnsafe(double now, double dt) {
     for (auto& icon : g_dock.icons) {
         auto button = icon.button.get();
         if (!icon.inFrame || !button || !xamlRoot ||
-            button.XamlRoot() != xamlRoot || button.ActualWidth() <= 0) {
+            button.XamlRoot() != xamlRoot) {
+            icon.ResetSlide();
+            continue;
+        }
+        // ItemsRepeater arranges cleared elements at -10000 minus their
+        // desired size. Hidden taskbars and ordinary scrolling don't count.
+        const auto offset = button.ActualOffset();
+        if (icon.app && offset.x <= -10000 && !icon.inRecyclePool) {
+            icon.inRecyclePool = true;
+            icon.checkTranslationAt = 0;
+            Safely(L"Clearing a recycled taskbar icon's translation", [&] {
+                ResetRecycledIconTranslation(icon, button);
+            });
+        }
+        if (button.ActualWidth() <= 0) {
             icon.ResetSlide();
             continue;
         }
@@ -7899,7 +7995,6 @@ bool OnRenderingUnsafe(double now, double dt) {
             continue;
         }
         // The layout position, without the mod's own transforms.
-        const auto offset = button.ActualOffset();
         const auto origin = parent.TransformToVisual(nullptr).TransformPoint(
             {offset.x, offset.y});
         const double width = button.ActualWidth();
@@ -8173,10 +8268,18 @@ bool OnRenderingUnsafe(double now, double dt) {
             // Windows can reuse a button between frames without parking it
             // offscreen first. Its ID can be empty briefly during layout.
             const auto appId = GetButtonAppId(item.button);
-            if (!appId.empty() &&
-                _wcsicmp(icon.slideAppId.c_str(), appId.c_str()) != 0) {
-                icon.ResetSlide();
-                icon.slideAppId = appId;
+            if (!appId.empty()) {
+                const bool changed = !SameDockIconApp(icon.slideAppId, appId);
+                if (icon.inRecyclePool ||
+                    (changed && !icon.slideAppId.empty())) {
+                    icon.inRecyclePool = false;
+                    // Check once on the existing extras pass after entrance.
+                    icon.checkTranslationAt = now + 0.5;
+                }
+                if (changed) {
+                    icon.ResetSlide();
+                    icon.slideAppId = appId;
+                }
             }
             // Keep the taskbar's native Image.Source. The button transform
             // magnifies it even when the shell has no suitable big icon.
@@ -8439,13 +8542,6 @@ bool OnRenderingUnsafe(double now, double dt) {
     }
 
     return busy;
-}
-
-// Taskbar buttons are recycled: a saved native picture belongs to an app,
-// not just to the Image object which happens to still be alive.
-bool SameDockIconApp(const std::wstring& saved, const std::wstring& current) {
-    return !saved.empty() && !current.empty() &&
-           _wcsicmp(saved.c_str(), current.c_str()) == 0;
 }
 
 // The app's own icon, as big as its button shows it now (the taskbar's
