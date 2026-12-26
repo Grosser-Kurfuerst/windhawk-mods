@@ -2818,6 +2818,9 @@ próprias licenças (acima).
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.h>
+#define WH_WINRT_WINUI2
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#undef WH_WINRT_WINUI2
 #undef WINRT_LEAN_AND_MEAN
 
 // The last lines the island's process logged (with their time), kept for
@@ -5620,11 +5623,11 @@ struct DockIcon {
     winrt::weak_ref<FrameworkElement> button;
     // Detached buttons can return with their event handlers still attached.
     bool inFrame = true;
+    // A reused button gets one translation reset after its next placement.
+    bool awaitingPlacement = false;
+    double repairAt = 0;
     // The icon image inside it, used to line the icon up with the dock.
     winrt::weak_ref<FrameworkElement> image;
-    // Reset once per trip to the pool and check once after reuse.
-    bool inRecyclePool = false;
-    double checkTranslationAt = 0;
     // Last 2D affine matrix pushed directly to the button's Composition
     // Visual.TransformMatrix (bypassing XAML RenderTransform/HWWalk, which can
     // stop pushing updates on recycled Taskbar.TaskListButton subtrees).
@@ -5742,6 +5745,8 @@ struct KeptImplicitAnimations {
         nullptr};
 };
 
+using TaskbarItemsRepeater = winrt::Microsoft::UI::Xaml::Controls::ItemsRepeater;
+
 // A taskbar's dock state. The other monitors' taskbars have the same
 // behavior as the main one (magnification, sliding and growing icons, dots,
 // the transparent taskbar's cut and shadow), with a state of their own each
@@ -5817,6 +5822,8 @@ struct DockState {
     double scrollMax = 0;
     winrt::weak_ref<FrameworkElement> pointerTarget;
     FrameworkElement::LayoutUpdated_revoker layoutRevoker;
+    TaskbarItemsRepeater::ElementClearing_revoker clearingRevoker;
+    TaskbarItemsRepeater::ElementPrepared_revoker preparedRevoker;
     // Whether it's the main taskbar's.
     bool isMain = false;
     // The dock shown for a notification (see ShowDockForNotification), and
@@ -6592,6 +6599,9 @@ void OnRunningStateChanged(winrt::weak_ref<FrameworkElement> weakButton,
     }
     icon->attention = attention;
 
+    if (icon->open && newState == L"NoRunningIndicator") {
+        icon->repairAt = 0;
+    }
     icon->open = open;
     // Its line, made by Windows only now for a pinned app: a dot too (see
     // UpdateDots), on the dock with its dots chosen.
@@ -6696,11 +6706,6 @@ std::wstring GetButtonAppId(FrameworkElement const& button) {
         id.erase(0, kPrefix.size());
     }
     return WithoutGroupingSuffix(std::move(id));
-}
-
-bool SameDockIconApp(const std::wstring& saved, const std::wstring& current) {
-    return !saved.empty() && !current.empty() &&
-           _wcsicmp(saved.c_str(), current.c_str()) == 0;
 }
 
 // Shows the whole dock for a moment, for a notification. The taskbar only
@@ -7083,70 +7088,92 @@ void FindIconExtras(FrameworkElement const& button,
     }
 }
 
-// On 26H2 a recycled Image#Icon can keep the exit animation's downward
-// translation even when XAML reports zero. Hand off that animation while
-// the button is in the repeater's pool, before any new entrance starts.
-void ResetRecycledIconTranslation(const DockIcon& icon,
-                                  FrameworkElement const& button) {
-    namespace Comp = winrt::Windows::UI::Composition;
-    const bool parked = icon.inRecyclePool;
-    if (!parked) {
-        auto frame = g_dock.frame.get();
-        if (!icon.inFrame || !icon.open || !button || !frame ||
-            !frame.XamlRoot() || button.XamlRoot() != frame.XamlRoot() ||
-            button.ActualWidth() <= 0 || button.ActualOffset().x < 0 ||
-            button.Visibility() != Visibility::Visible ||
-            !SameDockIconApp(icon.slideAppId, GetButtonAppId(button))) {
-            return;
-        }
+bool SameDockIconApp(const std::wstring& saved, const std::wstring& current);
+
+// A button can be cleared and prepared for the same app between frames.
+// Only mark it here while the repeater is arranging its elements.
+void OnIconSlot(HWND wnd, UIElement const& element, bool prepared) {
+    if (g_unloading || !AnimatesIcons()) {
+        return;
+    }
+    DockScope scope(wnd);
+    if (g_dock.wnd != wnd) {
+        return;
+    }
+    auto button = element.try_as<FrameworkElement>();
+    if (!button) {
+        return;
+    }
+    if (winrt::get_class_name(button) != L"Taskbar.TaskListButton") {
+        button = FindByClassName(button, L"Taskbar.TaskListButton");
+    }
+    auto icon = button ? FindDockIcon(button) : nullptr;
+    if (!icon || !icon->app) {
+        return;
+    }
+    icon->repairAt = 0;
+    icon->awaitingPlacement = prepared;
+}
+
+void WatchIconSlots(HWND wnd, FrameworkElement const& element) {
+    if (!AnimatesIcons() || !element) {
+        return;
+    }
+    auto repeater = element.try_as<TaskbarItemsRepeater>();
+    if (!repeater) {
+        return;
+    }
+    g_dock.clearingRevoker = repeater.ElementClearing(
+        winrt::auto_revoke, [wnd](auto const&, auto const& args) {
+            Safely(L"Following a retired taskbar slot", [&] {
+                OnIconSlot(wnd, args.Element(), false);
+            });
+        });
+    g_dock.preparedRevoker = repeater.ElementPrepared(
+        winrt::auto_revoke, [wnd](auto const&, auto const& args) {
+            Safely(L"Following a prepared taskbar slot", [&] {
+                OnIconSlot(wnd, args.Element(), true);
+            });
+        });
+}
+
+// An exit animation can leave a recycled icon out of view even when XAML
+// reports zero translation. Override it on the current image after layout.
+void ResyncReusedIcon(const DockIcon& icon, FrameworkElement const& button) {
+    auto frame = g_dock.frame.get();
+    if (g_unloading || !AnimatesIcons() || !icon.inFrame || !button || !frame ||
+        !frame.XamlRoot() || button.XamlRoot() != frame.XamlRoot() ||
+        button.Visibility() != Visibility::Visible || button.ActualWidth() <= 0 ||
+        button.ActualOffset().x <= -10000 ||
+        !SameDockIconApp(icon.slideAppId, GetButtonAppId(button))) {
+        return;
     }
     auto image = FindByName(button, L"Icon").try_as<Controls::Image>();
-    if (!image) {
+    if (!image || image.Visibility() != Visibility::Visible ||
+        image.ActualHeight() <= 0 || !image.Source()) {
         return;
     }
     auto visual = Hosting::ElementCompositionPreview::GetElementVisual(image);
-    auto props = visual.Properties();
     auto translation = image.Translation();
-    winrt::Windows::Foundation::Numerics::float3 offset{};
-    const bool hasOffset = props.TryGetVector3(L"Translation", offset) ==
-                           Comp::CompositionGetValueStatus::Succeeded;
-
-    // UIElement.Translation and the hand-off visual's property set are
-    // separate channels. On a live button only remove a settled exit value.
-    constexpr float kExitY = 50.0f;
-    const bool resetXaml = parked || std::fabs(translation.y - kExitY) < 0.1f;
-    const bool resetVisual =
-        hasOffset && (parked || std::fabs(offset.y - kExitY) < 0.1f);
-    if (!parked && (resetXaml || resetVisual)) {
-        auto info = visual.Compositor().CreateAnimationPropertyInfo();
-        info.AccessMode(Comp::AnimationPropertyAccessMode::ReadOnly);
-        image.as<Comp::IAnimationObject>().PopulatePropertyInfo(
-            L"Translation", info);
-        auto target = info.GetResolvedCompositionObject();
-        if (!target || target.TryGetAnimationController(
-                           info.GetResolvedCompositionObjectProperty()) ||
-            (hasOffset && props.TryGetAnimationController(L"Translation"))) {
-            return;
+    // The visual's optional property is separate from UIElement.Translation.
+    Safely(L"Resetting an icon visual's translation", [&] {
+        auto props = visual.Properties();
+        winrt::Windows::Foundation::Numerics::float3 v{};
+        if (props.TryGetVector3(L"Translation", v) ==
+            winrt::Windows::UI::Composition::CompositionGetValueStatus::Succeeded) {
+            props.StopAnimation(L"Translation");
+            v.y = 0;
+            props.InsertVector3(L"Translation", v);
         }
-    }
-    if (resetXaml) {
-        translation.y = 0;
-        image.Translation(translation);
-        if (parked) {
-            // A static zero-to-zero assignment needn't reach the compositor.
-            auto reset = visual.Compositor().CreateVector3KeyFrameAnimation();
-            reset.Target(L"Translation");
-            reset.InsertKeyFrame(0, translation);
-            reset.InsertKeyFrame(1, translation);
-            reset.Duration(std::chrono::milliseconds(1));
-            image.StartAnimation(reset);
-        }
-    }
-    if (resetVisual) {
-        props.StopAnimation(L"Translation");
-        offset.y = 0;
-        props.InsertVector3(L"Translation", offset);
-    }
+    });
+    translation.y = 0;
+    image.Translation(translation);
+    auto reset = visual.Compositor().CreateVector3KeyFrameAnimation();
+    reset.Target(L"Translation");
+    reset.InsertKeyFrame(0, translation);
+    reset.InsertKeyFrame(1, translation);
+    reset.Duration(std::chrono::milliseconds(1));
+    image.StartAnimation(reset);
 }
 
 // Measures each dock's icons' extras (see DockIcon::extrasTop), every second
@@ -7159,11 +7186,10 @@ void MeasureDockExtras() {
         bool changed = false;
         for (auto& icon : g_dock.icons) {
             auto button = icon.button.get();
-            if (icon.checkTranslationAt &&
-                NowSeconds() >= icon.checkTranslationAt) {
-                icon.checkTranslationAt = 0;
-                Safely(L"Checking a reused taskbar icon", [&] {
-                    ResetRecycledIconTranslation(icon, button);
+            if (icon.repairAt && NowSeconds() >= icon.repairAt) {
+                icon.repairAt = 0;
+                Safely(L"Resyncing a reused icon", [&] {
+                    ResyncReusedIcon(icon, button);
                 });
             }
             auto image = icon.image.get();
@@ -7537,7 +7563,8 @@ void RescanDockIcons(const std::vector<FrameworkElement>& buttons) {
             continue;
         }
         icon.inFrame = false;
-        icon.checkTranslationAt = 0;
+        icon.repairAt = 0;
+        icon.awaitingPlacement = icon.app;
         icon.magnification = 1;
         icon.ResetSlide();
         if (button && icon.clip) {
@@ -7970,21 +7997,7 @@ bool OnRenderingUnsafe(double now, double dt) {
     for (auto& icon : g_dock.icons) {
         auto button = icon.button.get();
         if (!icon.inFrame || !button || !xamlRoot ||
-            button.XamlRoot() != xamlRoot) {
-            icon.ResetSlide();
-            continue;
-        }
-        // ItemsRepeater arranges cleared elements at -10000 minus their
-        // desired size. Hidden taskbars and ordinary scrolling don't count.
-        const auto offset = button.ActualOffset();
-        if (icon.app && offset.x <= -10000 && !icon.inRecyclePool) {
-            icon.inRecyclePool = true;
-            icon.checkTranslationAt = 0;
-            Safely(L"Clearing a recycled taskbar icon's translation", [&] {
-                ResetRecycledIconTranslation(icon, button);
-            });
-        }
-        if (button.ActualWidth() <= 0) {
+            button.XamlRoot() != xamlRoot || button.ActualWidth() <= 0) {
             icon.ResetSlide();
             continue;
         }
@@ -7995,6 +8008,11 @@ bool OnRenderingUnsafe(double now, double dt) {
             continue;
         }
         // The layout position, without the mod's own transforms.
+        const auto offset = button.ActualOffset();
+        if (icon.app && offset.x <= -10000) {
+            icon.awaitingPlacement = true;
+            icon.repairAt = 0;
+        }
         const auto origin = parent.TransformToVisual(nullptr).TransformPoint(
             {offset.x, offset.y});
         const double width = button.ActualWidth();
@@ -8270,11 +8288,11 @@ bool OnRenderingUnsafe(double now, double dt) {
             const auto appId = GetButtonAppId(item.button);
             if (!appId.empty()) {
                 const bool changed = !SameDockIconApp(icon.slideAppId, appId);
-                if (icon.inRecyclePool ||
+                if (icon.awaitingPlacement ||
                     (changed && !icon.slideAppId.empty())) {
-                    icon.inRecyclePool = false;
-                    // Check once on the existing extras pass after entrance.
-                    icon.checkTranslationAt = now + 0.5;
+                    icon.awaitingPlacement = false;
+                    // Let the entrance play before the next extras pass.
+                    icon.repairAt = now + 0.5;
                 }
                 if (changed) {
                     icon.ResetSlide();
@@ -8542,6 +8560,13 @@ bool OnRenderingUnsafe(double now, double dt) {
     }
 
     return busy;
+}
+
+// Taskbar buttons are recycled: a saved native picture belongs to an app,
+// not just to the Image object which happens to still be alive.
+bool SameDockIconApp(const std::wstring& saved, const std::wstring& current) {
+    return !saved.empty() && !current.empty() &&
+           _wcsicmp(saved.c_str(), current.c_str()) == 0;
 }
 
 // The app's own icon, as big as its button shows it now (the taskbar's
@@ -9408,6 +9433,8 @@ void SetupDockBehavior(HWND hWnd,
     g_dock.background = winrt::make_weak(background);
     auto repeater = FindByName(frame, L"TaskbarFrameRepeater");
     g_dock.repeater = winrt::make_weak(repeater ? repeater : frame);
+    Safely(L"Watching app button reuse",
+           [&] { WatchIconSlots(hWnd, repeater); });
     g_dock.itemCount = -1;
     g_dock.since = NowSeconds();
 
@@ -9580,6 +9607,8 @@ void ResetDockOfTaskbar() {
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
+    g_dock.preparedRevoker.revoke();
+    g_dock.clearingRevoker.revoke();
     g_dock.layoutRevoker.revoke();
     // (Each part on its own: a retired element failing mustn't leave the
     // rest, its timers above all, running after the unload.)
@@ -9960,6 +9989,8 @@ void FreeXamlGlobals() {
     std::vector<FrameworkElement::SizeChanged_revoker>().swap(g_dotRevokers);
     std::vector<BadgeWatch>().swap(g_badgeWatches);
     StopWatchingProgressBars();
+    g_dock.preparedRevoker = {};
+    g_dock.clearingRevoker = {};
     g_dock.layoutRevoker = {};
     g_renderingRevoker = {};
 }
